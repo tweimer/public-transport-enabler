@@ -34,9 +34,13 @@ import org.msgpack.core.MessageUnpacker;
 
 import de.schildbach.pte.NetworkId;
 import de.schildbach.pte.Standard;
+import de.schildbach.pte.dto.Departure;
+import de.schildbach.pte.dto.Destination;
 import de.schildbach.pte.dto.JourneyRef;
 import de.schildbach.pte.dto.Line;
 import de.schildbach.pte.dto.Location;
+import de.schildbach.pte.dto.LocationType;
+import de.schildbach.pte.dto.PTDate;
 import de.schildbach.pte.dto.Position;
 import de.schildbach.pte.dto.Product;
 import de.schildbach.pte.dto.QueryDeparturesResult;
@@ -108,14 +112,15 @@ public abstract class AbstractNetworkProvider extends AbstractLocationSearchProv
 
     @Override
     public QueryDeparturesResult queryStationBoard(
-            final String stationId,
+            final Location station,
             @Nullable final Date time,
             final boolean arrivals,
             final int maxEvents,
             final EquivalentStationsMode equivsMode,
-            final Set<Product> products) throws IOException {
+            final Set<Product> products,
+            final boolean includeLinesAtStation) throws IOException {
         assertStationBoardMode(arrivals);
-        return queryDepartures(stationId, time, maxEvents, equivsMode, products);
+        return queryDepartures(station.id, time, maxEvents, equivsMode, products);
     }
 
     protected void assertStationBoardMode(final boolean arrivals) {
@@ -130,7 +135,9 @@ public abstract class AbstractNetworkProvider extends AbstractLocationSearchProv
             final int maxDepartures,
             final EquivalentStationsMode equivsMode,
             final Set<Product> products) throws IOException {
-        return queryStationBoard(stationId, time, false, maxDepartures, equivsMode, products);
+        return queryStationBoard(
+                new Location(LocationType.STATION, stationId),
+                time, false, maxDepartures, equivsMode, products, false);
     }
 
     @Deprecated
@@ -194,20 +201,13 @@ public abstract class AbstractNetworkProvider extends AbstractLocationSearchProv
         return this;
     }
 
-    public Style lineStyle(
-            final @Nullable String network,
-            final @Nullable Product product,
-            final @Nullable String label) {
-        return lineStyle(network, product, label, null);
-    }
-
     @Override
     public Style lineStyle(
-            final @Nullable String network,
+            final @Nullable String operator,
             final @Nullable Product product,
             final @Nullable String label,
             final @Nullable Style styleFromNetwork) {
-        return Standard.resolveLineStyle(styles, network, product, label, styleFromNetwork);
+        return Standard.resolveLineStyle(styles, operator, product, label, styleFromNetwork);
     }
 
     protected static String normalizeStationId(final String stationId) {
@@ -359,7 +359,7 @@ public abstract class AbstractNetworkProvider extends AbstractLocationSearchProv
             final String[] specialPlaces,
             final Line line,
             final Set<String> networksWithArbitraryDirections) {
-        if (line != null && line.network != null && networksWithArbitraryDirections.contains(line.network))
+        if (line != null && line.operator != null && networksWithArbitraryDirections.contains(line.operator))
             return noPlaceStationName(placeAndName);
         return parseSpaceDelimitedPlaceAndStation(placeAndName, specialPlaces);
     }
@@ -484,5 +484,104 @@ public abstract class AbstractNetworkProvider extends AbstractLocationSearchProv
             return new String[] { null, placeAndName };
 
         return new String[] { placeName, stationName };
+    }
+
+    public boolean isPredictionExpectedForPlannedTime(
+            final PTDate plannedTime,
+            final Date loadedAt) {
+        return Standard.isPredictionExpectedForPlannedTime(plannedTime, loadedAt);
+    }
+
+    public Departure createDeparture (
+            final Date loadedAt,
+            final boolean isArrival,
+            final PTDate plannedTime,
+            final PTDate predictedTime,
+            final Position plannedPosition,
+            final Position predictedPosition,
+            final Line line,
+            final Destination destination,
+            final boolean cancelled,
+            final int[] capacity,
+            final String message,
+            final JourneyRef journeyRef) {
+        return new Departure(loadedAt,
+                isArrival,
+                plannedTime, predictedTime,
+                predictedTime == null && !cancelled
+                        && isPredictionExpectedForPlannedTime(plannedTime, loadedAt),
+                plannedPosition, predictedPosition,
+                line, destination,
+                cancelled,
+                capacity,
+                message,
+                journeyRef);
+    }
+
+    public Stop createStop(
+            final Date loadedAt,
+            final Location location,
+            final PTDate plannedArrivalTime, final PTDate predictedArrivalTime,
+            final Position plannedArrivalPosition, final Position predictedArrivalPosition,
+            final boolean arrivalCancelled,
+            final PTDate plannedDepartureTime, final PTDate predictedDepartureTime,
+            final Position plannedDeparturePosition, final Position predictedDeparturePosition,
+            final boolean departureCancelled) {
+        return new Stop(
+                location,
+                plannedArrivalTime, predictedArrivalTime,
+                predictedArrivalTime == null && !arrivalCancelled
+                        && isPredictionExpectedForPlannedTime(plannedArrivalTime, loadedAt),
+                plannedArrivalPosition, predictedArrivalPosition,
+                arrivalCancelled,
+                plannedDepartureTime, predictedDepartureTime,
+                predictedDepartureTime == null && !departureCancelled
+                        && isPredictionExpectedForPlannedTime(plannedDepartureTime, loadedAt),
+                plannedDeparturePosition, predictedDeparturePosition,
+                departureCancelled);
+    }
+
+    public Stop createStop(
+            final Date loadedAt,
+            final Location location, final boolean departure,
+            final PTDate plannedTime, final PTDate predictedTime,
+            final Position plannedPosition, final Position predictedPosition,
+            final boolean cancelled) {
+        return new Stop(
+                location,
+                !departure ? plannedTime : null,
+                !departure ? predictedTime : null,
+                !departure ? predictedTime == null && !cancelled
+                        && isPredictionExpectedForPlannedTime(plannedTime, loadedAt) : false,
+                !departure ? plannedPosition : null,
+                !departure ? predictedPosition : null,
+                !departure ? cancelled : false,
+                departure ? plannedTime : null,
+                departure ? predictedTime : null,
+                departure ? predictedTime == null && !cancelled
+                        && isPredictionExpectedForPlannedTime(plannedTime, loadedAt) : false,
+                departure ? plannedPosition : null,
+                departure ? predictedPosition : null,
+                departure ? cancelled : false);
+    }
+
+    public Stop createStop(
+            final Location location,
+            final PTDate plannedArrivalTime, final Position plannedArrivalPosition,
+            final PTDate plannedDepartureTime, final Position plannedDeparturePosition) {
+        return new Stop(
+                location,
+                plannedArrivalTime,
+                null,
+                false,
+                plannedArrivalPosition,
+                null,
+                false,
+                plannedDepartureTime,
+                null,
+                false,
+                plannedDeparturePosition,
+                null,
+                false);
     }
 }

@@ -28,6 +28,7 @@ import de.schildbach.pte.dto.Line;
 import de.schildbach.pte.dto.Product;
 import de.schildbach.pte.dto.Style;
 
+import de.schildbach.pte.exception.ParserException;
 import okhttp3.HttpUrl;
 
 /**
@@ -49,18 +50,20 @@ public class GvhProvider extends AbstractEfaProvider {
     }
 
     @Override
-    protected Line parseLine(final @Nullable String id, final @Nullable String network, final @Nullable String mot,
+    protected Line parseLine(
+            final @Nullable String id, final @Nullable String network, final @Nullable String mot,
             final @Nullable String symbol, final @Nullable String name, final @Nullable String longName,
-            final @Nullable String trainType, final @Nullable String trainNum, final @Nullable String trainName) {
+            final @Nullable String trainType, final @Nullable String trainNum, final @Nullable String trainName
+    ) throws ParserException {
         if ("0".equals(mot)) {
             if ("RX".equals(trainType) && trainNum != null) // Express, Czech Republic
-                return new Line(id, network, Product.REGIONAL_TRAIN, "RX" + trainNum);
+                return newLine(id, network, Product.REGIONAL_TRAIN, "RX" + trainNum);
             if ("S4".equals(trainNum))
-                return new Line(id, network, Product.SUBURBAN_TRAIN, "S4");
+                return newLine(id, network, Product.SUBURBAN_TRAIN, "S4");
             if ("RS3".equals(trainNum)) // Regio S-Bahn
-                return new Line(id, network, Product.SUBURBAN_TRAIN, "RS3");
+                return newLine(id, network, Product.SUBURBAN_TRAIN, "RS3");
             if (longName != null && longName.startsWith("Bus ") && name != null)
-                return new Line(id, network, Product.BUS, name);
+                return newLine(id, network, Product.BUS, name);
         }
 
         return super.parseLine(id, network, mot, symbol, name, longName, trainType, trainNum, trainName);

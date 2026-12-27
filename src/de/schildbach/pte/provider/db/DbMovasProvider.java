@@ -26,7 +26,22 @@ import java.io.IOException;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Collections;
+import java.util.Date;
+import java.util.GregorianCalendar;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -65,10 +80,9 @@ import de.schildbach.pte.util.GeoUtils;
 import de.schildbach.pte.util.ParserUtils;
 import okhttp3.HttpUrl;
 
-/**
+/*
  * Provider implementation for movas API of Deutsche Bahn (Germany).
- * 
- * @author Andreas Schildbach
+ * see also: https://github.com/public-transport/db-vendo-client
  */
 public abstract class DbMovasProvider extends DbProvider {
     public static class Fernverkehr extends DbMovasProvider {
@@ -138,7 +152,7 @@ public abstract class DbMovasProvider extends DbProvider {
     );
     private final ResultHeader resultHeader;
 
-    private static final Map<String, Product> PRODUCTS_MAP = new LinkedHashMap<>() {
+    private static final Map<String, Product> PRODUCTS_MAP = new LinkedHashMap<String, Product>() {
         private static final long serialVersionUID = 8275557003393170940L;
 
         {
@@ -156,7 +170,7 @@ public abstract class DbMovasProvider extends DbProvider {
         }
     };
 
-    private static final Map<String, Product> SHORT_PRODUCTS_MAP = new LinkedHashMap<>() {
+    private static final Map<String, Product> SHORT_PRODUCTS_MAP = new LinkedHashMap<String, Product>() {
         private static final long serialVersionUID = -3576798382139244659L;
 
         {
@@ -177,7 +191,7 @@ public abstract class DbMovasProvider extends DbProvider {
         }
     };
 
-    private static final Map<LocationType, String> LOCATION_TYPE_MAP = new HashMap<>() {
+    private static final Map<LocationType, String> LOCATION_TYPE_MAP = new HashMap<LocationType, String>() {
         private static final long serialVersionUID = -2827675532432392114L;
 
         {
@@ -222,6 +236,18 @@ public abstract class DbMovasProvider extends DbProvider {
 
     protected DbMovasProvider(final NetworkId networkId) {
         super(networkId);
+// original PTE does this ... (presently not required)
+//        httpClient.setConnectionSpec(new ConnectionSpec.Builder(true)
+//                .tlsVersions(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2)
+//                .cipherSuites(
+//                        CipherSuite.TLS_AES_256_GCM_SHA384,
+//                        CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+//                        CipherSuite.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+//                        CipherSuite.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+//                        CipherSuite.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+//                        CipherSuite.TLS_CHACHA20_POLY1305_SHA256)
+//                .supportsTlsExtensions(true)
+//                .build());
         this.departureEndpoint = API_BASE.newBuilder().addPathSegments("bahnhofstafel/abfahrt").build();
         this.arrivalEndpoint = API_BASE.newBuilder().addPathSegments("bahnhofstafel/ankunft").build();
         this.tripEndpoint = API_BASE.newBuilder().addPathSegments("angebote/fahrplan").build();
@@ -339,8 +365,8 @@ public abstract class DbMovasProvider extends DbProvider {
         if (types == null || types.contains(LocationType.ANY))
             return "\"" + LOCATION_TYPE_MAP.get(LocationType.ANY) + "\"";
         return types.stream()
-                .map(LOCATION_TYPE_MAP::get)
-                .filter(Objects::nonNull)
+                .map(t -> LOCATION_TYPE_MAP.get(t))
+                .filter(t -> t != null)
                 .map(t -> "\"" + t + "\"")
                 .collect(Collectors.joining(", "));
     }
@@ -360,7 +386,7 @@ public abstract class DbMovasProvider extends DbProvider {
             id = lidStr;
             bahnhofsInfoId = null;
         }
-        Point coord;
+        Point coord = null;
         JSONObject pos = loc.optJSONObject("coordinates");
         if (pos == null) {
             pos = loc.optJSONObject("position");
@@ -439,24 +465,10 @@ public abstract class DbMovasProvider extends DbProvider {
         if (operatorName != null)
             messages.add("&#8226; " + operatorName);
         parseMessages(jny.optJSONArray("attributNotizen"), messages, this.messagesAsSimpleHtml ? "&#8226; " : null, 100);
-        if (messages.isEmpty())
-            return null;
-        if (this.messagesAsSimpleHtml)
-            messages.add(0, LESS_IMPORTANT_HTML_SPLIT_MARKER);
-        final String s = join(this.messagesAsSimpleHtml ? "<br>" : " - ", messages);
-        if (numImportant == 0)
-            return s.replace(LESS_IMPORTANT_HTML_SPLIT_MARKER + "<br>", LESS_IMPORTANT_HTML_SPLIT_MARKER);
-        return s.replace("<br>" + LESS_IMPORTANT_HTML_SPLIT_MARKER, LESS_IMPORTANT_HTML_SPLIT_MARKER);
+        return createJourneyMessagesString(messages, numImportant);
     }
 
-    // replace with String.join() at some point
-    private static String join(final CharSequence delimiter, final Iterable<? extends CharSequence> elements) {
-        final StringJoiner joiner = new StringJoiner(delimiter);
-        elements.forEach(joiner::add);
-        return joiner.toString();
-    }
-
-    private static final Set<String> bicycleAttributes = new HashSet<>() {
+    private static final Set<String> bicycleAttributes = new HashSet<String>() {
         private static final long serialVersionUID = 3738440155820969289L;
 
         {
@@ -467,7 +479,7 @@ public abstract class DbMovasProvider extends DbProvider {
         }
     };
 
-    private static final Set<String> wheelChairAttributes = new HashSet<>() {
+    private static final Set<String> wheelChairAttributes = new HashSet<String>() {
         private static final long serialVersionUID = 3738440155820969289L;
 
         {
@@ -497,12 +509,13 @@ public abstract class DbMovasProvider extends DbProvider {
             }
         }
         return new Line(
+                network,
                 jny.optString("zuglaufId", null),
                 operator,
                 product,
                 getSaneLineShortName(product, shortName),
                 name,
-                deutscheBahnLineStyle(operator, product, name),
+                lineStyle(operator, product, name, null),
                 lineAttrs,
                 null);
     }
@@ -544,11 +557,12 @@ public abstract class DbMovasProvider extends DbProvider {
         return 0;
     }
 
-    private Stop parseStop(final JSONObject stop, final Location fallbackLocation) throws JSONException {
+    private Stop parseStop(final Date now, final JSONObject stop, final Location fallbackLocation) throws JSONException {
         final Position gleis = parsePosition(stop.optString("gleis", null));
         final Position ezGleis = parsePosition(stop.optString("ezGleis", null));
         final int cancelled = parseCancelled(stop);
-        return new Stop(
+        return createStop(
+                now,
                 Optional.ofNullable(parseLocation(stop.optJSONObject("ort"))).orElse(fallbackLocation),
                 parseIso8601WOffset(stop.optString("ankunftsDatum", null)),
                 parseIso8601WOffset(stop.optString("ezAnkunftsDatum", null)),
@@ -558,12 +572,12 @@ public abstract class DbMovasProvider extends DbProvider {
                 gleis, ezGleis, (cancelled & 2) != 0);
     }
 
-    private List<Stop> parseStops(final JSONArray stops) throws JSONException {
+    private List<Stop> parseStops(final Date now, final JSONArray stops) throws JSONException {
         if (stops == null)
             return null;
         final List<Stop> out = new LinkedList<>();
         for (int i = 0; i < stops.length(); i++) {
-            out.add(parseStop(stops.getJSONObject(i), null));
+            out.add(parseStop(now, stops.getJSONObject(i), null));
         }
         return out;
     }
@@ -623,9 +637,10 @@ public abstract class DbMovasProvider extends DbProvider {
     }
 
     private Trip.Public parseJourney(final JSONObject journey, final DbJourneyRef journeyRef) throws JSONException {
+        final Date now = new Date();
         Stop departureStop = null;
         Stop arrivalStop = null;
-        final List<Stop> intermediateStops = parseStops(journey.optJSONArray("halte"));
+        final List<Stop> intermediateStops = parseStops(now, journey.optJSONArray("halte"));
         if (intermediateStops != null && intermediateStops.size() >= 2) {
             final int size = intermediateStops.size();
             departureStop = intermediateStops.get(0);
@@ -633,7 +648,7 @@ public abstract class DbMovasProvider extends DbProvider {
             intermediateStops.remove(size - 1);
             intermediateStops.remove(0);
         }
-        String operator = journeyRef.line != null ? journeyRef.line.network : null;
+        String operator = journeyRef.line != null ? journeyRef.line.operator : null;
         if (operator == null) {
             final JSONArray attributNotizen = journey.optJSONArray("attributNotizen");
             if (attributNotizen != null) {
@@ -666,11 +681,12 @@ public abstract class DbMovasProvider extends DbProvider {
     }
 
     private Trip.Leg parseLeg(final JSONObject abschnitt, final Supplier<String> journeyRequestIdSupplier) throws JSONException {
-        Stop departureStop = null;
-        Stop arrivalStop = null;
+        final Date now = new Date();
+        final Stop departureStop;
+        final Stop arrivalStop;
         final String typ = abschnitt.optString("typ", null);
         final boolean isPublicTransportLeg = "FAHRZEUG".equals(typ);
-        final List<Stop> intermediateStops = parseStops(abschnitt.optJSONArray("halte"));
+        final List<Stop> intermediateStops = parseStops(now, abschnitt.optJSONArray("halte"));
         if (intermediateStops != null && intermediateStops.size() >= 2 && isPublicTransportLeg) {
             final int size = intermediateStops.size();
             departureStop = intermediateStops.get(0);
@@ -678,8 +694,8 @@ public abstract class DbMovasProvider extends DbProvider {
             intermediateStops.remove(size - 1);
             intermediateStops.remove(0);
         } else {
-            departureStop = parseStop(abschnitt, parseLocation(abschnitt.optJSONObject("abgangsOrt")));
-            arrivalStop = parseStop(abschnitt, parseLocation(abschnitt.optJSONObject("ankunftsOrt")));
+            departureStop = parseStop(now, abschnitt, parseLocation(abschnitt.optJSONObject("abgangsOrt")));
+            arrivalStop = parseStop(now, abschnitt, parseLocation(abschnitt.optJSONObject("ankunftsOrt")));
         }
         if (isPublicTransportLeg) {
             String produktGattung = abschnitt.optString("produktGattung", null);
@@ -899,9 +915,6 @@ public abstract class DbMovasProvider extends DbProvider {
             return new QueryTripsResult(this.resultHeader, QueryTripsResult.Status.SERVICE_DOWN);
         } catch (final JSONException x) {
             throw new ParserException("cannot parse json: '" + page + "' on " + url, x);
-        } catch (final IOException | RuntimeException e) {
-            log.error("queryTrips", e);
-            return new QueryTripsResult(this.resultHeader, QueryTripsResult.Status.SERVICE_DOWN);
         }
     }
 
@@ -915,7 +928,7 @@ public abstract class DbMovasProvider extends DbProvider {
                 + "\"reservierungsKontingenteVorhanden\":false}";
 
         final HttpUrl url = this.tripReconEndpoint;
-        final String contentType = "application/x.db.vendo.mob.verbindungssuche.v8+json";
+        final String contentType = "application/x.db.vendo.mob.verbindungssuche.v9+json";
 
         String page = null;
         try {
@@ -936,9 +949,6 @@ public abstract class DbMovasProvider extends DbProvider {
             return new QueryTripsResult(this.resultHeader, QueryTripsResult.Status.SERVICE_DOWN);
         } catch (final JSONException x) {
             throw new ParserException("cannot parse json: '" + page + "' on " + url, x);
-        } catch (final IOException | RuntimeException e) {
-            log.error("queryReloadTrip", e);
-            return new QueryTripsResult(this.resultHeader, QueryTripsResult.Status.SERVICE_DOWN);
         }
     }
 
@@ -996,20 +1006,18 @@ public abstract class DbMovasProvider extends DbProvider {
             return new NearbyLocationsResult(this.resultHeader, NearbyLocationsResult.Status.INVALID_ID);
         } catch (final JSONException x) {
             throw new ParserException("cannot parse json: '" + page + "' on " + url, x);
-        } catch (final IOException | RuntimeException e) {
-            log.error("queryNearbyLocations", e);
-            return new NearbyLocationsResult(this.resultHeader, NearbyLocationsResult.Status.SERVICE_DOWN);
         }
     }
 
     @Override
     public QueryDeparturesResult queryStationBoard(
-            final String stationId,
+            final Location station,
             final @Nullable Date time,
             final boolean arrivals,
             int maxDepartures,
             final EquivalentStationsMode equivsMode,
-            final Set<Product> products) throws IOException {
+            final Set<Product> products,
+            final boolean includeLinesAtStation) throws IOException {
         assertStationBoardMode(arrivals);
         // TODO only 1 hour of results returned, find secret parameter?
         if (maxDepartures == 0)
@@ -1017,6 +1025,7 @@ public abstract class DbMovasProvider extends DbProvider {
         final Calendar c = new GregorianCalendar(timeZone);
         c.setTime(time);
 
+        final String stationId = station.id;
         final String request = "{\"anfragezeit\": \"" + formatTime(c) + "\"," //
                 + "\"datum\": \"" + formatDate(c) + "\"," //
                 + "\"ursprungsBahnhofId\": \"" + formatLid(stationId) + "\"," //
@@ -1028,6 +1037,7 @@ public abstract class DbMovasProvider extends DbProvider {
         String page = null;
         try {
             page = doRequest(url, request, contentType);
+            final Date now = new Date();
             final QueryDeparturesResult result = new QueryDeparturesResult(this.resultHeader);
             final JSONObject head = new JSONObject(page);
             final JSONArray deps = head.getJSONArray(arrivals ? "bahnhofstafelAnkunftPositionen" : "bahnhofstafelAbfahrtPositionen");
@@ -1042,9 +1052,9 @@ public abstract class DbMovasProvider extends DbProvider {
                 if (equivsMode == EquivalentStationsMode.USE_META && !stationId.equals(location.id)) {
                     continue;
                 }
-                StationDepartures stationDepartures = result.findStationDepartures(location.id);
+                StationDepartures stationDepartures = result.findStationDepartures(location);
                 if (stationDepartures == null) {
-                    stationDepartures = new StationDepartures(location, new ArrayList<>(8), null);
+                    stationDepartures = new StationDepartures(location, new ArrayList<Departure>(8), null);
                     result.stationDepartures.add(stationDepartures);
                 }
 
@@ -1053,15 +1063,17 @@ public abstract class DbMovasProvider extends DbProvider {
                 if (produktGattung == null)
                     produktGattung = dep.optString("produktGattungen", null);
                 final Line line = parseLine(dep, produktGattung);
-                final Stop stop = parseStop(dep, location);
+                final Stop stop = parseStop(now, dep, location);
                 final String administrationId = dep.optString("administrationId", null);
+                final String verkehrsmittelNummer = dep.optString("verkehrsmittelNummer", null);
                 final String zugNummer = dep.optString("zugNummer", null);
-                final Departure departure = new Departure(
+                final Departure departure = createDeparture(
+                        now,
                         arrivals,
                         arrivals ? stop.plannedArrivalTime : stop.plannedDepartureTime,
                         arrivals ? stop.predictedArrivalTime : stop.predictedDepartureTime,
-                        line,
                         stop.plannedDeparturePosition, stop.predictedDeparturePosition,
+                        line,
                         parseDirection(dep, arrivals, LocationType.STATION),
                         cancelled,
                         null,
@@ -1079,15 +1091,12 @@ public abstract class DbMovasProvider extends DbProvider {
             }
 
             for (final StationDepartures stationDepartures : result.stationDepartures)
-                stationDepartures.departures.sort(Departure.TIME_COMPARATOR);
+                Collections.sort(stationDepartures.departures, Departure.TIME_COMPARATOR);
             return result;
         } catch (final InternalErrorException | BlockedException e) {
             return new QueryDeparturesResult(this.resultHeader, QueryDeparturesResult.Status.INVALID_STATION);
         } catch (final JSONException x) {
             throw new ParserException("cannot parse json: '" + page + "' on " + url, x);
-        } catch (final IOException | RuntimeException e) {
-            log.error("queryDepartures", e);
-            return new QueryDeparturesResult(this.resultHeader, QueryDeparturesResult.Status.SERVICE_DOWN);
         }
     }
 
@@ -1120,9 +1129,6 @@ public abstract class DbMovasProvider extends DbProvider {
             return new SuggestLocationsResult(this.resultHeader, locations);
         } catch (final JSONException x) {
             throw new ParserException("cannot parse json: '" + page + "' on " + url, x);
-        } catch (final IOException | RuntimeException e) {
-            log.error("error getting locations", e);
-            return new SuggestLocationsResult(this.resultHeader, SuggestLocationsResult.Status.SERVICE_DOWN);
         }
     }
 
@@ -1171,7 +1177,7 @@ public abstract class DbMovasProvider extends DbProvider {
             final boolean loadPath) throws IOException {
         final HttpUrl url = this.journeyEndpoint.newBuilder()
                 .addPathSegment(journeyRef.journeyId)
-                .addQueryParameter("poly", Boolean.toString(loadPath))
+                .addQueryParameter("poly", loadPath ? "true" : "false")
                 .build();
         final String contentType = "application/x.db.vendo.mob.zuglauf.v2+json";
         String page = null;
@@ -1188,9 +1194,6 @@ public abstract class DbMovasProvider extends DbProvider {
             return new QueryJourneyResult(this.resultHeader, QueryJourneyResult.Status.SERVICE_DOWN);
         } catch (final JSONException x) {
             throw new ParserException("cannot parse json: '" + page + "' on " + url, x);
-        } catch (final IOException | RuntimeException e) {
-            log.error("queryJourney", e);
-            return new QueryJourneyResult(this.resultHeader, QueryJourneyResult.Status.SERVICE_DOWN);
         }
     }
 

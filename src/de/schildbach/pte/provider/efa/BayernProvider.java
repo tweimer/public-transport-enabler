@@ -22,6 +22,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import javax.annotation.Nullable;
 
@@ -33,6 +34,7 @@ import de.schildbach.pte.dto.Style;
 import de.schildbach.pte.dto.Style.Shape;
 import de.schildbach.pte.dto.TripOptions;
 
+import de.schildbach.pte.exception.ParserException;
 import okhttp3.HttpUrl;
 
 /**
@@ -55,7 +57,9 @@ public class BayernProvider extends AbstractEfaProvider {
     }
 
     public BayernProvider(final HttpUrl apiBase) {
-        super(NetworkId.BAYERN, apiBase, DEPARTURE_MONITOR_ENDPOINT, TRIP_ENDPOINT, STOP_FINDER_ENDPOINT, null, null, null);
+        super(NetworkId.BAYERN, false,
+                apiBase, DEPARTURE_MONITOR_ENDPOINT, TRIP_ENDPOINT, STOP_FINDER_ENDPOINT,
+                null, null, null);
 
         setRequestUrlEncoding(StandardCharsets.UTF_8);
         setIncludeRegionId(false);
@@ -74,19 +78,21 @@ public class BayernProvider extends AbstractEfaProvider {
     }
 
     @Override
-    protected Line parseLine(final @Nullable String id, final @Nullable String network, final @Nullable String mot,
+    protected Line parseLine(
+            final @Nullable String id, final @Nullable String network, final @Nullable String mot,
             final @Nullable String symbol, final @Nullable String name, final @Nullable String longName,
-            final @Nullable String trainType, final @Nullable String trainNum, final @Nullable String trainName) {
+            final @Nullable String trainType, final @Nullable String trainNum, final @Nullable String trainName
+    ) throws ParserException {
         if ("0".equals(mot)) {
             if ("M".equals(trainType) && trainNum != null && trainName != null && trainName.endsWith("Meridian"))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "M" + trainNum);
+                return newLine(id, network, Product.REGIONAL_TRAIN, "M" + trainNum);
             if ("ZUG".equals(trainType) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, trainNum);
+                return newLine(id, network, Product.REGIONAL_TRAIN, trainNum);
         } else if ("1".equals(mot)) {
             if ("ABR".equals(trainType) || "ABELLIO Rail NRW GmbH".equals(trainName))
-                return new Line(id, network, Product.SUBURBAN_TRAIN, "ABR" + trainNum);
+                return newLine(id, network, Product.SUBURBAN_TRAIN, "ABR" + trainNum);
             if ("SBB".equals(trainType) || "SBB GmbH".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "SBB" + Objects.toString(trainNum, ""));
+                return newLine(id, network, Product.REGIONAL_TRAIN, "SBB" + Objects.toString(trainNum, ""));
         } else if ("5".equals(mot)) {
             if (name != null && name.startsWith("Stadtbus Linie ")) // Lindau
                 return super.parseLine(id, network, mot, symbol, name.substring(15), longName, trainType, trainNum,
@@ -95,28 +101,28 @@ public class BayernProvider extends AbstractEfaProvider {
                 return super.parseLine(id, network, mot, symbol, name, longName, trainType, trainNum, trainName);
         } else if ("16".equals(mot)) {
             if ("EC".equals(trainType) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "EC" + trainNum);
+                return newLine(id, network, Product.HIGH_SPEED_TRAIN, "EC" + trainNum);
             if ("IC".equals(trainType) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "IC" + trainNum);
+                return newLine(id, network, Product.HIGH_SPEED_TRAIN, "IC" + trainNum);
             if ("ICE".equals(trainType) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "ICE" + trainNum);
+                return newLine(id, network, Product.HIGH_SPEED_TRAIN, "ICE" + trainNum);
             if ("CNL".equals(trainType) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "CNL" + trainNum);
+                return newLine(id, network, Product.HIGH_SPEED_TRAIN, "CNL" + trainNum);
             if ("THA".equals(trainType) && trainNum != null) // Thalys
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "THA" + trainNum);
+                return newLine(id, network, Product.HIGH_SPEED_TRAIN, "THA" + trainNum);
             if ("TGV".equals(trainType) && trainNum != null) // Train a grande Vitesse
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "TGV" + trainNum);
+                return newLine(id, network, Product.HIGH_SPEED_TRAIN, "TGV" + trainNum);
             if ("RJ".equals(trainType) && trainNum != null) // railjet
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "RJ" + trainNum);
+                return newLine(id, network, Product.HIGH_SPEED_TRAIN, "RJ" + trainNum);
             if ("WB".equals(trainType) && trainNum != null) // WESTbahn
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "WB" + trainNum);
+                return newLine(id, network, Product.HIGH_SPEED_TRAIN, "WB" + trainNum);
             if ("HKX".equals(trainType) && trainNum != null) // Hamburg-Köln-Express
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "HKX" + trainNum);
+                return newLine(id, network, Product.HIGH_SPEED_TRAIN, "HKX" + trainNum);
             if ("D".equals(trainType) && trainNum != null) // Schnellzug
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "D" + trainNum);
+                return newLine(id, network, Product.HIGH_SPEED_TRAIN, "D" + trainNum);
 
             if ("IR".equals(trainType) && trainNum != null) // InterRegio
-                return new Line(id, network, Product.REGIONAL_TRAIN, "IR" + trainNum);
+                return newLine(id, network, Product.REGIONAL_TRAIN, "IR" + trainNum);
         }
 
         return super.parseLine(id, network, mot, symbol, name, longName, trainType, trainNum, trainName);
@@ -158,11 +164,15 @@ public class BayernProvider extends AbstractEfaProvider {
 //    }
 
     @Override
-    protected void appendTripRequestParameters(final HttpUrl.Builder url, final Location from,
-            final @Nullable Location via, final Location to, final Date time, final boolean dep,
-            final @Nullable TripOptions options, final boolean loadPath) {
-        super.appendTripRequestParameters(url, from, via, to, time, dep, options, loadPath);
+    protected void appendProductParameters(final HttpUrl.Builder url, final Set<Product> products) {
+        super.appendProductParameters(url, products);
         url.addEncodedQueryParameter("inclMOT_11", "on");
+    }
+
+    @Override
+    protected void appendTripOptionsRequestParameters(
+            final HttpUrl.Builder url, @Nullable TripOptions options
+    ) {
         url.addEncodedQueryParameter("calcOneDirection", "1");
     }
 

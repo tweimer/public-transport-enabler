@@ -61,27 +61,19 @@ public class StvLegacyProvider extends AbstractEfaProvider {
             final int maxDistance,
             final int maxLocations,
             final Set<Product> products) throws IOException {
-        if (location.hasCoord())
-            return mobileCoordRequest(types, location.coord, maxDistance, maxLocations);
-
-        if (location.type != LocationType.STATION)
-            throw new IllegalArgumentException("cannot handle: " + location.type);
-
-        throw new IllegalArgumentException("station"); // TODO
+        return queryNearbyLocationsMobile(types, location, equivsMode, maxDistance, maxLocations, products);
     }
 
     @Override
     public QueryDeparturesResult queryStationBoard(
-            final String stationId,
+            final Location station,
             final @Nullable Date time,
             final boolean arrivals,
             final int maxEvents,
             final EquivalentStationsMode equivsMode,
-            final Set<Product> products) throws IOException {
-        assertStationBoardMode(arrivals);
-        requireNonNull(stationId);
-
-        return queryDeparturesMobile(stationId, time, maxEvents, equivsMode);
+            final Set<Product> products,
+            final boolean includeLinesAtStation) throws IOException {
+        return queryStationBoardMobile(station, time, arrivals, maxEvents, equivsMode, products, includeLinesAtStation);
     }
 
     @Override

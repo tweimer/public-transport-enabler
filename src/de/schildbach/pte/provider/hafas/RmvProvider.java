@@ -18,6 +18,7 @@
 package de.schildbach.pte.provider.hafas;
 
 import java.io.Serial;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -29,6 +30,7 @@ import javax.annotation.Nullable;
 
 import de.schildbach.pte.NetworkId;
 import de.schildbach.pte.dto.Line;
+import de.schildbach.pte.dto.PTDate;
 import de.schildbach.pte.dto.Product;
 import de.schildbach.pte.dto.Style;
 import de.schildbach.pte.Standard;
@@ -76,6 +78,13 @@ public class RmvProvider extends AbstractHafasClientInterfaceProvider {
     protected String additionalJnyFltrL() {
         return super.additionalJnyFltrL()
                 + ",{\"value\": \"GROUP_PT\",\"mode\":\"INC\",\"type\":\"GROUP\"}";
+    }
+
+    private static final long RMV_DELETES_PREDICTION_AFTER = 5 * 60000L; // 5 minutes
+
+    @Override
+    public boolean isPredictionExpectedForPlannedTime(final PTDate plannedTime, final Date loadedAt) {
+        return Standard.isPredictionExpectedForPlannedTime(plannedTime, loadedAt, RMV_DELETES_PREDICTION_AFTER);
     }
 
     // town (place) and stop name.
@@ -168,16 +177,26 @@ public class RmvProvider extends AbstractHafasClientInterfaceProvider {
     protected static final Map<String, Style> STYLES = new HashMap<>();
 
     static {
-        STYLES.put(Product.HIGH_SPEED_TRAIN.toString(),
-                new Style(RMV_SHAPE, Standard.COLOR_BACKGROUND_HIGH_SPEED_TRAIN, Style.RED, Style.RED));
-        STYLES.put(Product.REGIONAL_TRAIN.toString(), new Style(RMV_SHAPE, Standard.COLOR_BACKGROUND_REGIONAL_TRAIN, Style.WHITE));
-        STYLES.put(Product.SUBURBAN_TRAIN.toString(), new Style(RMV_SHAPE, Standard.COLOR_BACKGROUND_SUBURBAN_TRAIN, Style.WHITE));
-        STYLES.put(Product.SUBWAY.toString(), new Style(RMV_SHAPE, Standard.COLOR_BACKGROUND_SUBWAY, Style.WHITE));
-        STYLES.put(Product.TRAM.toString(), new Style(RMV_SHAPE, Standard.COLOR_BACKGROUND_TRAM, Style.WHITE));
-        STYLES.put(Product.BUS.toString(), new Style(Standard.COLOR_BACKGROUND_BUS, Style.WHITE));
-        STYLES.put(Product.ON_DEMAND.toString(), new Style(Standard.COLOR_BACKGROUND_ON_DEMAND, Style.WHITE));
-        STYLES.put(Product.FERRY.toString(), new Style(RMV_SHAPE, Standard.COLOR_BACKGROUND_FERRY, Style.WHITE));
-        STYLES.put(Product.REPLACEMENT_SERVICE.toString(), new Style(Standard.COLOR_BACKGROUND_REPLACEMENT_SERVICE, Style.WHITE));
+//        STYLES.put(Product.HIGH_SPEED_TRAIN.toString(),
+//                new Style(RMV_SHAPE, Standard.COLOR_BACKGROUND_HIGH_SPEED_TRAIN, Style.RED, Style.RED));
+//        STYLES.put(Product.REGIONAL_TRAIN.toString(), new Style(RMV_SHAPE, Standard.COLOR_BACKGROUND_REGIONAL_TRAIN, Style.WHITE));
+//        STYLES.put(Product.SUBURBAN_TRAIN.toString(), new Style(RMV_SHAPE, Standard.COLOR_BACKGROUND_SUBURBAN_TRAIN, Style.WHITE));
+//        STYLES.put(Product.SUBWAY.toString(), new Style(RMV_SHAPE, Standard.COLOR_BACKGROUND_SUBWAY, Style.WHITE));
+//        STYLES.put(Product.TRAM.toString(), new Style(RMV_SHAPE, Standard.COLOR_BACKGROUND_TRAM, Style.WHITE));
+//        STYLES.put(Product.BUS.toString(), new Style(Standard.COLOR_BACKGROUND_BUS, Style.WHITE));
+//        STYLES.put(Product.ON_DEMAND.toString(), new Style(Standard.COLOR_BACKGROUND_ON_DEMAND, Style.WHITE));
+//        STYLES.put(Product.FERRY.toString(), new Style(RMV_SHAPE, Standard.COLOR_BACKGROUND_FERRY, Style.WHITE));
+//        STYLES.put(Product.REPLACEMENT_SERVICE.toString(), new Style(Standard.COLOR_BACKGROUND_REPLACEMENT_SERVICE, Style.WHITE));
+        STYLES.put(Character.toString(Product.HIGH_SPEED_TRAIN.code), new Style(RMV_SHAPE, Style.rgb(0, 0, 0), Style.WHITE));
+        STYLES.put(Character.toString(Product.REGIONAL_TRAIN.code), new Style(RMV_SHAPE, Style.rgb(0, 0, 0), Style.WHITE));
+        STYLES.put(Character.toString(Product.SUBURBAN_TRAIN.code), new Style(RMV_SHAPE, Style.rgb(0, 151, 87), Style.WHITE));
+        STYLES.put(Character.toString(Product.SUBWAY.code), new Style(RMV_SHAPE, Style.rgb(0, 101, 174), Style.WHITE));
+        STYLES.put(Character.toString(Product.TRAM.code), new Style(RMV_SHAPE, Style.rgb(224, 116, 0), Style.WHITE));
+        STYLES.put(Character.toString(Product.BUS.code), new Style(RMV_SHAPE, Style.rgb(167, 22, 128), Style.WHITE));
+        STYLES.put(Character.toString(Product.ON_DEMAND.code), new Style(RMV_SHAPE, Style.rgb(189, 135, 0), Style.WHITE));
+        STYLES.put(Character.toString(Product.FERRY.code), new Style(RMV_SHAPE, Style.rgb(119, 91, 152), Style.WHITE));
+        STYLES.put(Character.toString(Product.REPLACEMENT_SERVICE.code), new Style(Standard.COLOR_BACKGROUND_REPLACEMENT_SERVICE, Style.WHITE));
+
         STYLES.put(null, new Style(Style.DKGRAY, Style.WHITE));
 
 //        STYLES.put("UU1", new Style(RMV_SHAPE, Style.rgb(184, 41, 47), Style.WHITE));
@@ -209,90 +228,90 @@ public class RmvProvider extends AbstractHafasClientInterfaceProvider {
 //        STYLES.put("T20", new Style(RMV_SHAPE, Style.WHITE, Style.rgb(148, 149, 152), Style.rgb(148, 149, 152)));
 //        STYLES.put("T21", new Style(RMV_SHAPE, Style.rgb(242, 135, 183), Style.WHITE));
 
-        STYLES.put("RRB10", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRB12", new Style(RMV_SHAPE, Style.rgb(148, 91, 54), Style.WHITE));
-        STYLES.put("RRB15", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRB16", new Style(RMV_SHAPE, Style.rgb(0, 126, 197), Style.WHITE));
-        STYLES.put("RRB21", new Style(RMV_SHAPE, Style.rgb(0, 126, 197), Style.WHITE));
-        STYLES.put("RRB22", new Style(RMV_SHAPE, Style.rgb(238, 29, 35), Style.WHITE));
-        STYLES.put("RRB23", new Style(RMV_SHAPE, Style.rgb(21, 192, 242), Style.WHITE));
-        STYLES.put("RRB26", new Style(RMV_SHAPE, Style.rgb(0, 126, 197), Style.WHITE));
-        STYLES.put("RRB29", new Style(RMV_SHAPE, Style.rgb(199, 125, 180), Style.WHITE));
-        STYLES.put("RRB31", new Style(RMV_SHAPE, Style.rgb(21, 192, 242), Style.WHITE));
-        STYLES.put("RRB33", new Style(RMV_SHAPE, Style.rgb(148, 91, 54), Style.WHITE));
-        STYLES.put("RRB34", new Style(RMV_SHAPE, Style.rgb(0, 126, 197), Style.WHITE));
-        STYLES.put("RRB35", new Style(RMV_SHAPE, Style.rgb(144, 38, 143), Style.WHITE));
-        STYLES.put("RRB37", new Style(RMV_SHAPE, Style.rgb(144, 38, 143), Style.WHITE));
-        STYLES.put("RRB38", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRB39", new Style(RMV_SHAPE, Style.rgb(21, 192, 242), Style.WHITE));
-        STYLES.put("RRB4", new Style(RMV_SHAPE, Style.rgb(21, 192, 242), Style.WHITE));
-        STYLES.put("RRB40", new Style(RMV_SHAPE, Style.rgb(144, 38, 143), Style.WHITE));
-        STYLES.put("RRB41", new Style(RMV_SHAPE, Style.rgb(144, 38, 143), Style.WHITE));
-        STYLES.put("RRB45", new Style(RMV_SHAPE, Style.rgb(0, 126, 197), Style.WHITE));
-        STYLES.put("RRB46", new Style(RMV_SHAPE, Style.rgb(148, 91, 54), Style.WHITE));
-        STYLES.put("RRB47", new Style(RMV_SHAPE, Style.rgb(199, 125, 180), Style.WHITE));
-        STYLES.put("RRB48", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRB49", new Style(RMV_SHAPE, Style.rgb(0, 126, 197), Style.WHITE));
-        STYLES.put("RRB5", new Style(RMV_SHAPE, Style.rgb(144, 38, 143), Style.WHITE));
-        STYLES.put("RRB50", new Style(RMV_SHAPE, Style.rgb(238, 29, 35), Style.WHITE));
-        STYLES.put("RRB51", new Style(RMV_SHAPE, Style.rgb(238, 29, 35), Style.WHITE));
-        STYLES.put("RRB52", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRB53", new Style(RMV_SHAPE, Style.rgb(199, 125, 180), Style.WHITE));
-        STYLES.put("RRB56", new Style(RMV_SHAPE, Style.rgb(0, 126, 197), Style.WHITE));
-        STYLES.put("RRB58", new Style(RMV_SHAPE, Style.rgb(144, 38, 143), Style.WHITE));
-        STYLES.put("RRB6", new Style(RMV_SHAPE, Style.rgb(21, 192, 242), Style.WHITE));
-        STYLES.put("RRB61", new Style(RMV_SHAPE, Style.rgb(0, 126, 197), Style.WHITE));
-        STYLES.put("RRB62", new Style(RMV_SHAPE, Style.rgb(199, 125, 180), Style.WHITE));
+        STYLES.put("RRB10", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+        STYLES.put("RRB12", new Style(RMV_SHAPE, Style.rgb(149, 83, 40), Style.WHITE));
+        STYLES.put("RRB15", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+        STYLES.put("RRB16", new Style(RMV_SHAPE, Style.rgb(0, 117, 191), Style.WHITE));
+        STYLES.put("RRB21", new Style(RMV_SHAPE, Style.rgb(0, 117, 191), Style.WHITE));
+        STYLES.put("RRB22", new Style(RMV_SHAPE, Style.rgb(227, 6, 19), Style.WHITE));
+        STYLES.put("RRB23", new Style(RMV_SHAPE, Style.rgb(11, 187, 239), Style.WHITE));
+        STYLES.put("RRB26", new Style(RMV_SHAPE, Style.rgb(0, 117, 191), Style.WHITE));
+        STYLES.put("RRB29", new Style(RMV_SHAPE, Style.rgb(206, 128, 180), Style.WHITE));
+        STYLES.put("RRB31", new Style(RMV_SHAPE, Style.rgb(11, 187, 239), Style.WHITE));
+        STYLES.put("RRB33", new Style(RMV_SHAPE, Style.rgb(149, 83, 40), Style.WHITE));
+        STYLES.put("RRB34", new Style(RMV_SHAPE, Style.rgb(0, 117, 191), Style.WHITE));
+        STYLES.put("RRB35", new Style(RMV_SHAPE, Style.rgb(149, 27, 129), Style.WHITE));
+        STYLES.put("RRB37", new Style(RMV_SHAPE, Style.rgb(149, 27, 129), Style.WHITE));
+        STYLES.put("RRB38", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+        STYLES.put("RRB39", new Style(RMV_SHAPE, Style.rgb(11, 187, 239), Style.WHITE));
+        STYLES.put("RRB4", new Style(RMV_SHAPE, Style.rgb(11, 187, 239), Style.WHITE));
+        STYLES.put("RRB41", new Style(RMV_SHAPE, Style.rgb(149, 27, 129), Style.WHITE));
+        STYLES.put("RRB42", new Style(RMV_SHAPE, Style.rgb(149, 27, 129), Style.WHITE));
+        STYLES.put("RRB45", new Style(RMV_SHAPE, Style.rgb(0, 117, 191), Style.WHITE));
+        STYLES.put("RRB46", new Style(RMV_SHAPE, Style.rgb(149, 83, 40), Style.WHITE));
+        STYLES.put("RRB47", new Style(RMV_SHAPE, Style.rgb(206, 128, 180), Style.WHITE));
+        STYLES.put("RRB48", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+        STYLES.put("RRB49", new Style(RMV_SHAPE, Style.rgb(0, 117, 191), Style.WHITE));
+        STYLES.put("RRB5", new Style(RMV_SHAPE, Style.rgb(149, 27, 129), Style.WHITE));
+        STYLES.put("RRB50", new Style(RMV_SHAPE, Style.rgb(227, 6, 19), Style.WHITE));
+        STYLES.put("RRB51", new Style(RMV_SHAPE, Style.rgb(227, 6, 19), Style.WHITE));
+        STYLES.put("RRB52", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+        STYLES.put("RRB53", new Style(RMV_SHAPE, Style.rgb(206, 128, 180), Style.WHITE));
+        STYLES.put("RRB56", new Style(RMV_SHAPE, Style.rgb(0, 117, 191), Style.WHITE));
+        STYLES.put("RRB58", new Style(RMV_SHAPE, Style.rgb(149, 27, 129), Style.WHITE));
+        STYLES.put("RRB6", new Style(RMV_SHAPE, Style.rgb(11, 187, 239), Style.WHITE));
+        STYLES.put("RRB61", new Style(RMV_SHAPE, Style.rgb(0, 117, 191), Style.WHITE));
+        STYLES.put("RRB62", new Style(RMV_SHAPE, Style.rgb(206, 128, 180), Style.WHITE));
         STYLES.put("RRB63", new Style(RMV_SHAPE, Style.rgb(21, 192, 242), Style.WHITE));
-        STYLES.put("RRB65", new Style(RMV_SHAPE, Style.rgb(199, 125, 180), Style.WHITE));
-        STYLES.put("RRB66", new Style(RMV_SHAPE, Style.rgb(0, 126, 197), Style.WHITE));
-        STYLES.put("RRB67", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRB68", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRB69", new Style(RMV_SHAPE, Style.rgb(21, 192, 242), Style.WHITE));
-        STYLES.put("RRB75", new Style(RMV_SHAPE, Style.rgb(0, 126, 197), Style.WHITE));
-        STYLES.put("RRB79", new Style(RMV_SHAPE, Style.rgb(199, 125, 180), Style.WHITE));
-        STYLES.put("RRB81", new Style(RMV_SHAPE, Style.rgb(238, 29, 35), Style.WHITE));
-        STYLES.put("RRB82", new Style(RMV_SHAPE, Style.rgb(238, 29, 35), Style.WHITE));
-        STYLES.put("RRB84", new Style(RMV_SHAPE, Style.rgb(21, 167, 150), Style.WHITE));
+        STYLES.put("RRB65", new Style(RMV_SHAPE, Style.rgb(11, 187, 239), Style.WHITE));
+        STYLES.put("RRB66", new Style(RMV_SHAPE, Style.rgb(0, 117, 191), Style.WHITE));
+        STYLES.put("RRB68", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+        STYLES.put("RRB69", new Style(RMV_SHAPE, Style.rgb(11, 187, 239), Style.WHITE));
+        STYLES.put("RRB75", new Style(RMV_SHAPE, Style.rgb(0, 117, 191), Style.WHITE));
+        STYLES.put("RRB79", new Style(RMV_SHAPE, Style.rgb(206, 128, 180), Style.WHITE));
+        STYLES.put("RRB81", new Style(RMV_SHAPE, Style.rgb(227, 6, 19), Style.WHITE));
+        STYLES.put("RRB82", new Style(RMV_SHAPE, Style.rgb(227, 6, 19), Style.WHITE));
+        STYLES.put("RRB84", new Style(RMV_SHAPE, Style.rgb(0, 160, 146), Style.WHITE));
         STYLES.put("RRB85", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRB86", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRB87", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRB88", new Style(RMV_SHAPE, Style.rgb(148, 91, 54), Style.WHITE));
-        STYLES.put("RRB90", new Style(RMV_SHAPE, Style.rgb(144, 38, 143), Style.WHITE));
-        STYLES.put("RRB94", new Style(RMV_SHAPE, Style.rgb(0, 126, 197), Style.WHITE));
-        STYLES.put("RRB95", new Style(RMV_SHAPE, Style.rgb(238, 29, 35), Style.WHITE));
-        STYLES.put("RRB96", new Style(RMV_SHAPE, Style.rgb(0, 126, 197), Style.WHITE));
-        STYLES.put("RRB97", new Style(RMV_SHAPE, Style.rgb(148, 91, 54), Style.WHITE));
-        STYLES.put("RRE10a", new Style(RMV_SHAPE, Style.rgb(0, 126, 197), Style.WHITE));
-        STYLES.put("RRE13", new Style(RMV_SHAPE, Style.rgb(21, 192, 242), Style.WHITE));
-        STYLES.put("RRE14", new Style(RMV_SHAPE, Style.rgb(144, 38, 143), Style.WHITE));
-        STYLES.put("RRE15", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRE17", new Style(RMV_SHAPE, Style.rgb(199, 125, 180), Style.WHITE));
-        STYLES.put("RRE2", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRE20", new Style(RMV_SHAPE, Style.rgb(238, 29, 35), Style.WHITE));
-        STYLES.put("RRE24", new Style(RMV_SHAPE, Style.rgb(0, 126, 197), Style.WHITE));
-        STYLES.put("RRE25", new Style(RMV_SHAPE, Style.rgb(0, 126, 197), Style.WHITE));
-        STYLES.put("RRE3", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRE30", new Style(RMV_SHAPE, Style.rgb(238, 29, 35), Style.WHITE));
-        STYLES.put("RRE39", new Style(RMV_SHAPE, Style.rgb(21, 192, 242), Style.WHITE));
-        STYLES.put("RRE4", new Style(RMV_SHAPE, Style.rgb(144, 38, 143), Style.WHITE));
-        STYLES.put("RRE5", new Style(RMV_SHAPE, Style.rgb(144, 38, 143), Style.WHITE));
-        STYLES.put("RRE50", new Style(RMV_SHAPE, Style.rgb(238, 29, 35), Style.WHITE));
-        STYLES.put("RRE54", new Style(RMV_SHAPE, Style.rgb(144, 38, 143), Style.WHITE));
-        STYLES.put("RRE55", new Style(RMV_SHAPE, Style.rgb(144, 38, 143), Style.WHITE));
-        STYLES.put("RRE59", new Style(RMV_SHAPE, Style.rgb(144, 38, 143), Style.WHITE));
-        STYLES.put("RRE60", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRE70", new Style(RMV_SHAPE, Style.rgb(238, 29, 35), Style.WHITE));
-        STYLES.put("RRE80", new Style(RMV_SHAPE, Style.rgb(238, 29, 35), Style.WHITE));
-        STYLES.put("RRE85", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRE87", new Style(RMV_SHAPE, Style.rgb(148, 91, 54), Style.WHITE));
+        STYLES.put("RRB86", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+        STYLES.put("RRB87", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+        STYLES.put("RRB88", new Style(RMV_SHAPE, Style.rgb(149, 83, 40), Style.WHITE));
+        STYLES.put("RRB90", new Style(RMV_SHAPE, Style.rgb(149, 27, 129), Style.WHITE));
+        STYLES.put("RRB94", new Style(RMV_SHAPE, Style.rgb(0, 117, 191), Style.WHITE));
+        STYLES.put("RRB96", new Style(RMV_SHAPE, Style.rgb(0, 117, 191), Style.WHITE));
+        STYLES.put("RRB97", new Style(RMV_SHAPE, Style.rgb(149, 83, 40), Style.WHITE));
+        STYLES.put("RRE10a", new Style(RMV_SHAPE, Style.rgb(0, 117, 191), Style.WHITE));
+        STYLES.put("RRE13", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+        STYLES.put("RRE14", new Style(RMV_SHAPE, Style.rgb(149, 27, 129), Style.WHITE));
+        STYLES.put("RRE17", new Style(RMV_SHAPE, Style.rgb(206, 128, 180), Style.WHITE));
+        STYLES.put("RRE19", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+        STYLES.put("RRE2", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+        STYLES.put("RRE20", new Style(RMV_SHAPE, Style.rgb(227, 6, 19), Style.WHITE));
+        STYLES.put("RRE24", new Style(RMV_SHAPE, Style.rgb(0, 117, 191), Style.WHITE));
+        STYLES.put("RRE25", new Style(RMV_SHAPE, Style.rgb(0, 117, 191), Style.WHITE));
+        STYLES.put("RRE3", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+        STYLES.put("RRE30", new Style(RMV_SHAPE, Style.rgb(227, 6, 19), Style.WHITE));
+        STYLES.put("RRE39", new Style(RMV_SHAPE, Style.rgb(11, 187, 239), Style.WHITE));
+        STYLES.put("RRE4", new Style(RMV_SHAPE, Style.rgb(149, 27, 129), Style.WHITE));
+        STYLES.put("RRE40", new Style(RMV_SHAPE, Style.rgb(227, 6, 19), Style.WHITE));
+        STYLES.put("RRE5", new Style(RMV_SHAPE, Style.rgb(149, 27, 129), Style.WHITE));
+        STYLES.put("RRE50", new Style(RMV_SHAPE, Style.rgb(227, 6, 19), Style.WHITE));
+        STYLES.put("RRE54", new Style(RMV_SHAPE, Style.rgb(149, 27, 129), Style.WHITE));
+        STYLES.put("RRE55", new Style(RMV_SHAPE, Style.rgb(149, 27, 129), Style.WHITE));
+        STYLES.put("RRE59", new Style(RMV_SHAPE, Style.rgb(149, 27, 129), Style.WHITE));
+        STYLES.put("RRE60", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+        STYLES.put("RRE70", new Style(RMV_SHAPE, Style.rgb(227, 6, 19), Style.WHITE));
+        STYLES.put("RRE80", new Style(RMV_SHAPE, Style.rgb(227, 6, 19), Style.WHITE));
+        STYLES.put("RRE85", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+        STYLES.put("RRE87", new Style(RMV_SHAPE, Style.rgb(149, 83, 40), Style.WHITE));
         STYLES.put("RRE9", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRE97", new Style(RMV_SHAPE, Style.rgb(148, 91, 54), Style.WHITE));
-        STYLES.put("RRE98", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("RRE99", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
+        STYLES.put("RRE97", new Style(RMV_SHAPE, Style.rgb(149, 83, 40), Style.WHITE));
+        STYLES.put("RRE98", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+        STYLES.put("RRE99", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+
 
         // X-bus, RMV has changed to single color for all X-buses
-        STYLES.put("B:X", new Style(RMV_SHAPE, Style.rgb(230, 0, 125), Style.WHITE));
+        STYLES.put("B:X", new Style(RMV_SHAPE, Style.rgb(229, 0, 125), Style.WHITE));
 //        STYLES.put("BX11", new Style(RMV_SHAPE, Style.rgb(167, 22, 128), Style.WHITE));
 //        STYLES.put("BX14", new Style(RMV_SHAPE, Style.rgb(0, 103, 148), Style.WHITE));
 //        STYLES.put("BX15", new Style(RMV_SHAPE, Style.rgb(168, 138, 91), Style.WHITE));
@@ -328,15 +347,15 @@ public class RmvProvider extends AbstractHafasClientInterfaceProvider {
 //        STYLES.put("BX95", new Style(RMV_SHAPE, Style.rgb(91, 196, 190), Style.WHITE));
 
         // S-Bahn Rhein-Main
-        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS1", new Style(RMV_SHAPE, Style.rgb(0, 149, 217), Style.WHITE));
-        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS2", new Style(RMV_SHAPE, Style.rgb(238, 29, 35), Style.WHITE));
-        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS3", new Style(RMV_SHAPE, Style.rgb(0, 168, 149), Style.WHITE));
-        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS4", new Style(RMV_SHAPE, Style.rgb(254, 202, 10), Style.BLACK));
-        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS5", new Style(RMV_SHAPE, Style.rgb(148, 91, 54), Style.WHITE));
-        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS6", new Style(RMV_SHAPE, Style.rgb(244, 121, 33), Style.WHITE));
-        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS7", new Style(RMV_SHAPE, Style.rgb(32, 84, 63), Style.WHITE));
-        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS8", new Style(RMV_SHAPE, Style.rgb(139, 198, 62), Style.WHITE));
-        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS9", new Style(RMV_SHAPE, Style.rgb(144, 38, 143), Style.WHITE));
+        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS1", new Style(RMV_SHAPE, Style.rgb(0, 139, 210), Style.WHITE));
+        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS2", new Style(RMV_SHAPE, Style.rgb(227, 6, 19), Style.WHITE));
+        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS3", new Style(RMV_SHAPE, Style.rgb(0, 153, 138), Style.WHITE));
+        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS4", new Style(RMV_SHAPE, Style.rgb(255, 204, 0), Style.BLACK));
+        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS5", new Style(RMV_SHAPE, Style.rgb(149, 83, 40), Style.WHITE));
+        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS6", new Style(RMV_SHAPE, Style.rgb(238, 114, 3), Style.WHITE));
+        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS7", new Style(RMV_SHAPE, Style.rgb(33, 75, 53), Style.WHITE));
+        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS8", new Style(RMV_SHAPE, Style.rgb(149, 193, 31), Style.WHITE));
+        STYLES.put("DB Regio AG S-Bahn Rhein-Main|SS9", new Style(RMV_SHAPE, Style.rgb(149, 27, 129), Style.WHITE));
 
         // S-Bahn Rhein-Neckar
         STYLES.put("DB Regio AG Mitte Region Südwest|SS1", new Style(RMV_SHAPE, Style.rgb(238, 29, 35), Style.WHITE));
@@ -356,16 +375,15 @@ public class RmvProvider extends AbstractHafasClientInterfaceProvider {
         STYLES.put("DB Regio AG Mitte Region Südwest|RRE9", new Style(RMV_SHAPE, Style.rgb(127, 194, 65), Style.WHITE));
 
         // U-Bahn Frankfurt
-        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU1", new Style(RMV_SHAPE, Style.rgb(183, 40, 46), Style.WHITE));
-        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU2", new Style(RMV_SHAPE, Style.rgb(15, 161, 81), Style.WHITE));
-        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU3", new Style(RMV_SHAPE, Style.rgb(74, 93, 169), Style.WHITE));
-        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU4", new Style(RMV_SHAPE, Style.rgb(239, 89, 161), Style.WHITE));
-        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU5", new Style(RMV_SHAPE, Style.rgb(0, 121, 66), Style.WHITE));
-        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU6", new Style(RMV_SHAPE, Style.rgb(0, 114, 188), Style.WHITE));
-        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU7", new Style(RMV_SHAPE, Style.rgb(227, 160, 35), Style.WHITE));
-        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU8", new Style(RMV_SHAPE, Style.rgb(199, 125, 180), Style.WHITE));
-        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU9", new Style(RMV_SHAPE, Style.rgb(244, 217, 48), Style.BLACK));
-
+        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU1", new Style(RMV_SHAPE, Style.rgb(181, 31, 31), Style.WHITE));
+        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU2", new Style(RMV_SHAPE, Style.rgb(0, 150, 65), Style.WHITE));
+        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU3", new Style(RMV_SHAPE, Style.rgb(78, 85, 161), Style.WHITE));
+        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU4", new Style(RMV_SHAPE, Style.rgb(234, 82, 151), Style.WHITE));
+        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU5", new Style(RMV_SHAPE, Style.rgb(0, 115, 57), Style.WHITE));
+        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU6", new Style(RMV_SHAPE, Style.rgb(0, 117, 191), Style.WHITE));
+        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU7", new Style(RMV_SHAPE, Style.rgb(229, 161, 0), Style.WHITE));
+        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU8", new Style(RMV_SHAPE, Style.rgb(206, 128, 180), Style.WHITE));
+        STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|UU9", new Style(RMV_SHAPE, Style.rgb(249, 218, 27), Style.BLACK));
         // Tram Frankfurt
         STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|T11", new Style(RMV_SHAPE, Style.rgb(253, 195, 0), Style.WHITE));
         STYLES.put("Stadtwerke Verkehrsgesellschaft Frankfurt|T12", new Style(RMV_SHAPE, Style.rgb(197, 68, 9), Style.WHITE));

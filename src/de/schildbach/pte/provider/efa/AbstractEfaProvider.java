@@ -20,8 +20,11 @@ package de.schildbach.pte.provider.efa;
 import static de.schildbach.pte.util.Preconditions.checkState;
 import static java.util.Objects.requireNonNull;
 
+import android.annotation.SuppressLint;
+
 import java.io.IOException;
 import java.io.Reader;
+import java.io.Serial;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Currency;
@@ -51,6 +54,7 @@ import org.xmlpull.v1.XmlPullParser;
 import org.xmlpull.v1.XmlPullParserException;
 import org.xmlpull.v1.XmlPullParserFactory;
 
+import de.schildbach.oeffi.Constants;
 import de.schildbach.pte.NetworkId;
 import de.schildbach.pte.dto.Departure;
 import de.schildbach.pte.dto.Destination;
@@ -72,6 +76,7 @@ import de.schildbach.pte.dto.QueryTripsResult;
 import de.schildbach.pte.dto.ResultHeader;
 import de.schildbach.pte.dto.StationDepartures;
 import de.schildbach.pte.dto.Stop;
+import de.schildbach.pte.dto.Style;
 import de.schildbach.pte.dto.SuggestLocationsResult;
 import de.schildbach.pte.dto.SuggestedLocation;
 import de.schildbach.pte.dto.PTDate;
@@ -119,6 +124,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
     private final HttpUrl coordEndpoint;
     private final HttpUrl tripStopTimesEndpoint;
     private final HttpUrl stopSeqCoordEndpoint;
+    private final boolean statefulTripContextSupported;
 
     private String language = "de";
     private boolean needsSpEncId = false;
@@ -135,40 +141,124 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
     private final XmlPullParserFactory parserFactory;
 
-    private static class Context implements QueryTripsContext {
+    public static class SessionContext {
+        private String sessionId;
+        private String requestId;
+    }
+
+    private interface EfaQueryTripsContext extends QueryTripsContext {
+        void setSession(final SessionContext sessionContext);
+        void setTimes(final Date earliestTime, final Date latestTime);
+    }
+
+    private static class StatefulQueryTripsContext implements EfaQueryTripsContext {
         private static final long serialVersionUID = 5683979131609096441L;
 
-        private final String context;
+        private String sessionId;
+        private int requestId;
 
-        private Context(final String context) {
-            this.context = context;
+        @Override
+        public void setSession(final SessionContext sessionContext) {
+            this.sessionId = sessionContext.sessionId;
+            final String requestId = sessionContext.requestId;
+            this.requestId = requestId == null ? 1: Integer.parseInt(requestId);
+        }
+
+        @Override
+        public void setTimes(final Date earliestTime, final Date latestTime) {
+        }
+
+        public String getSessionId() {
+            return sessionId;
+        }
+
+        public synchronized String getNextRequestId() {
+            final String id = Integer.toString(requestId);
+            // requestId += 1;
+            return id;
         }
 
         @Override
         public boolean canQueryLater() {
-            return context != null;
+            return sessionId != null;
         }
 
         @Override
         public boolean canQueryEarlier() {
-            return false; // TODO enable earlier querying
+            return sessionId != null; // original PTE always returns false and comments a to-do. why?
         }
 
         @Override
         public String toString() {
-            return getClass().getName() + "[" + context + "]";
+            return getClass().getName() + "[" + sessionId + "]";
+        }
+    }
+
+    public static class StatelessQueryTripsContext implements EfaQueryTripsContext {
+        @Serial
+        private static final long serialVersionUID = 3369508237895354567L;
+
+        public final Location from, via, to;
+        public final boolean dep;
+        public final TripOptions options;
+        public Date earliestTime, latestTime;
+
+        public StatelessQueryTripsContext(
+                final Location from, final @Nullable Location via, final Location to,
+                final boolean dep,
+                final TripOptions options) {
+            this.from = from;
+            this.via = via;
+            this.to = to;
+            this.dep = dep;
+            this.options = options;
+        }
+
+        public StatelessQueryTripsContext(final StatelessQueryTripsContext other, final boolean dep) {
+            this.from = other.from;
+            this.via = other.via;
+            this.to = other.to;
+            this.dep = dep;
+            this.options = other.options;
+            this.earliestTime = other.earliestTime;
+            this.latestTime = other.latestTime;
+        }
+
+        @Override
+        public void setSession(final SessionContext sessionContext) {
+        }
+
+        @Override
+        public void setTimes(final Date earliestTime, final Date latestTime) {
+            this.earliestTime = earliestTime;
+            this.latestTime = latestTime;
+        }
+
+        @Override
+        public boolean canQueryLater() {
+            return true;
+        }
+
+        @Override
+        public boolean canQueryEarlier() {
+            return true;
         }
     }
 
     protected AbstractEfaProvider(final NetworkId network, final HttpUrl apiBase) {
-        this(network, apiBase, null, null, null, null, null, null);
+        this(network, true, apiBase);
+    }
+
+    protected AbstractEfaProvider(final NetworkId network, final boolean statefulTripContextSupported, final HttpUrl apiBase) {
+        this(network, statefulTripContextSupported, apiBase, null, null, null, null, null, null);
     }
 
     protected AbstractEfaProvider(
-            final NetworkId network, final HttpUrl apiBase, final String departureMonitorEndpoint,
+            final NetworkId network, final boolean statefulTripContextSupported,
+            final HttpUrl apiBase, final String departureMonitorEndpoint,
             final String tripEndpoint, final String stopFinderEndpoint, final String coordEndpoint,
             final String tripStopTimesEndpoint, final String stopSeqCoordEndpoint) {
-        this(network,
+        this(network, statefulTripContextSupported,
                 apiBase.newBuilder()
                         .addPathSegment(departureMonitorEndpoint != null ? departureMonitorEndpoint
                                 : DEFAULT_DEPARTURE_MONITOR_ENDPOINT)
@@ -189,7 +279,8 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
     }
 
     private AbstractEfaProvider(
-            final NetworkId network, final HttpUrl departureMonitorEndpoint,
+            final NetworkId network, final boolean statefulTripContextSupported,
+            final HttpUrl departureMonitorEndpoint,
             final HttpUrl tripEndpoint, final HttpUrl stopFinderEndpoint, final HttpUrl coordEndpoint,
             final HttpUrl tripStopTimesEndpoint, final HttpUrl stopSeqCoordEndpoint) {
         super(network);
@@ -201,12 +292,19 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
             throw new RuntimeException(x);
         }
 
+        this.statefulTripContextSupported = statefulTripContextSupported;
         this.departureMonitorEndpoint = departureMonitorEndpoint;
         this.tripEndpoint = tripEndpoint;
         this.stopFinderEndpoint = stopFinderEndpoint;
         this.coordEndpoint = coordEndpoint;
         this.tripStopTimesEndpoint = tripStopTimesEndpoint;
         this.stopSeqCoordEndpoint = stopSeqCoordEndpoint;
+
+        if (statefulTripContextSupported) {
+            // help to prevent lost sessions
+            httpClient.setUseHttp1_1(true);
+            httpClient.setSingleLongTermConnection(true);
+        }
     }
 
     protected AbstractEfaProvider setLanguage(final String language) {
@@ -275,10 +373,10 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         return CAPABILITIES;
     }
 
-    private void appendCommonRequestParams(final HttpUrl.Builder url, final String outputFormat) {
+    private void appendCommonRequestParams(final HttpUrl.Builder url, final String outputFormat, final boolean stateless) {
         url.addEncodedQueryParameter("outputFormat", outputFormat);
         url.addEncodedQueryParameter("language", language != null ? language : userInterfaceLanguage);
-        url.addEncodedQueryParameter("stateless", "1");
+        url.addEncodedQueryParameter("stateless", stateless ? "1" : "0");
         url.addEncodedQueryParameter("coordOutputFormat", COORD_FORMAT);
         url.addEncodedQueryParameter("coordOutputFormatTail", Integer.toString(COORD_FORMAT_TAIL));
     }
@@ -339,7 +437,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
             return new SuggestLocationsResult(header, locations);
         } catch (final JSONException x) {
-            throw new RuntimeException("cannot parse: '" + page + "' on " + url, x);
+            throw new ParserException("cannot parse: '" + page + "' on " + url, x);
         }
     }
 
@@ -355,7 +453,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         return null;
     }
 
-    private SuggestedLocation parseJsonPoint(final JSONObject point) throws JSONException {
+    private SuggestedLocation parseJsonPoint(final JSONObject point) throws ParserException, JSONException {
         String type = point.getString("type");
         if ("any".equals(type))
             type = point.getString("anyType");
@@ -364,18 +462,19 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         final String object = normalizeLocationName(point.optString("object"));
         final String postcode = point.optString("postcode");
         final int quality = point.getInt("quality");
+        final Set<Product> products = parseProductList(point.optString("modes"));
         final JSONObject ref = point.getJSONObject("ref");
         final String id = ref.getString("id");
-        String place = ref.getString("place");
-        if (place != null && place.length() == 0)
+        String place = ref.optString("place", null);
+        if (place != null && place.isEmpty())
             place = null;
         final Point coord = parseCoord(ref.optString("coords", null));
 
         final Location location;
         if ("stop".equals(type)) {
             if (!stateless.startsWith(id))
-                throw new RuntimeException("id mismatch: '" + id + "' vs '" + stateless + "'");
-            location = new Location(LocationType.STATION, id, coord, place, object);
+                throw new InvalidDataException("id mismatch: '" + id + "' vs '" + stateless + "'");
+            location = new Location(LocationType.STATION, id, coord, place, object, products);
         } else if ("poi".equals(type)) {
             location = new Location(LocationType.POI, stateless, coord, place, object);
         } else if ("crossing".equals(type)) {
@@ -386,7 +485,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         } else if ("postcode".equals(type)) {
             location = new Location(LocationType.ADDRESS, stateless, coord, place, postcode);
         } else {
-            throw new JSONException("unknown type: " + type);
+            throw new InvalidDataException("unknown type: " + type);
         }
 
         return new SuggestedLocation(location, quality);
@@ -394,7 +493,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
     protected void appendStopfinderRequestParameters(final HttpUrl.Builder url, final CharSequence constraint,
             final String outputFormat, final @Nullable Set<LocationType> types, final int maxLocations) {
-        appendCommonRequestParams(url, outputFormat);
+        appendCommonRequestParams(url, outputFormat, true);
         url.addEncodedQueryParameter("locationServerActive", "1");
         if (includeRegionId)
             url.addEncodedQueryParameter("regionID_sf", "1"); // prefer own region
@@ -427,7 +526,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
             try {
                 final XmlPullParser pp = parserFactory.newPullParser();
                 pp.setInput(body.charStream());
-                final ResultHeader header = enterEfa(pp);
+                final ResultHeader header = enterEfa(pp, null);
                 XmlPullUtil.optSkip(pp, "ers");
 
                 final List<SuggestedLocation> locations = new ArrayList<>();
@@ -437,7 +536,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                         final String name = normalizeLocationName(XmlPullUtil.valueTag(pp, "n"));
                         final String u = XmlPullUtil.valueTag(pp, "u");
                         if (!"sf".equals(u))
-                            throw new RuntimeException("unknown usage: " + u);
+                            throw new InvalidDataException("unknown usage: " + u);
                         final String ty = XmlPullUtil.valueTag(pp, "ty");
                         final LocationType type;
                         if ("stop".equals(ty))
@@ -451,7 +550,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                         else if ("singlehouse".equals(ty))
                             type = LocationType.ADDRESS;
                         else
-                            throw new RuntimeException("unknown type: " + ty);
+                            throw new InvalidDataException("unknown type: " + ty);
 
                         XmlPullUtil.enter(pp, "r");
 
@@ -490,9 +589,11 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         return result.get();
     }
 
-    private void appendCoordRequestParameters(final HttpUrl.Builder url, final Set<LocationType> types,
-            final Point coord, final int maxDistance, final int maxLocations) {
-        appendCommonRequestParams(url, "XML");
+    private void appendCoordRequestParameters(
+            final HttpUrl.Builder url, final Set<LocationType> types,
+            final Point coord, final int maxDistance, final int maxLocations
+    ) throws ParserException {
+        appendCommonRequestParams(url, "XML", true);
         url.addEncodedQueryParameter("coord", ParserUtils.urlEncode(String.format(Locale.ENGLISH, "%.7f:%.7f:%s",
                 coord.getLonAsDouble(), coord.getLatAsDouble(), COORD_FORMAT), requestUrlEncoding));
         url.addEncodedQueryParameter("coordListOutputFormat", useStringCoordListOutputFormat ? "string" : "list");
@@ -506,7 +607,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
             else if (type == LocationType.POI)
                 url.addEncodedQueryParameter("type_" + i, "POI_POINT");
             else
-                throw new IllegalArgumentException("cannot handle location type: " + type);
+                throw new InvalidDataException("cannot handle location type: " + type);
             i++;
         }
     }
@@ -520,8 +621,19 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         final HttpClient.Callback callback = (bodyPeek, body) -> {
             try {
                 final XmlPullParser pp = parserFactory.newPullParser();
-                pp.setInput(body.charStream());
-                final ResultHeader header = enterItdRequest(pp);
+                final Reader reader = body.charStream();
+
+//                final java.io.BufferedReader bufferedReader = new java.io.BufferedReader(reader);
+//                bufferedReader.mark(1000000);
+//                String s;
+//                final StringBuilder b = new StringBuilder();
+//                while ((s = bufferedReader.readLine()) != null) b.append(s);
+//                s = b.toString();
+//                bufferedReader.reset();
+//                pp.setInput(bufferedReader);
+                pp.setInput(reader);
+
+                final ResultHeader header = enterItdRequest(pp, null);
 
                 XmlPullUtil.enter(pp, "itdCoordInfoRequest");
 
@@ -540,7 +652,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                         else if ("POI_POINT".equals(type))
                             locationType = LocationType.POI;
                         else
-                            throw new IllegalStateException("unknown type: " + type);
+                            throw new InvalidDataException("unknown type: " + type);
 
                         String id = XmlPullUtil.optAttr(pp, "stateless", null);
                         if (id == null)
@@ -556,18 +668,23 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                         if (path != null) {
                             final Point coord1 = path.get(0);
 
-                            EnumSet<Product> products = null;
+                            Set<Product> products = null;
                             if (XmlPullUtil.optEnter(pp, "genAttrList")) {
                                 while (XmlPullUtil.optEnter(pp, "genAttrElem")) {
                                     final String attrName = XmlPullUtil.valueTag(pp, "name");
                                     final String attrValue = XmlPullUtil.valueTag(pp, "value");
                                     XmlPullUtil.skipExit(pp, "genAttrElem");
 
-                                    if ("STOP_MAJOR_MEANS".equals(attrName)) {
-                                        products = EnumSet.noneOf(Product.class);
-                                        final Product product = majorMeansToProduct(Integer.parseInt(attrValue));
-                                        if (product != null)
-                                            products.add(product);
+//                                    if ("STOP_MAJOR_MEANS".equals(attrName)) {
+//                                        products = EnumSet.noneOf(Product.class);
+//                                        final Product product = majorMeansToProduct(Integer.parseInt(attrValue));
+//                                        if (product != null)
+//                                            products.add(product);
+//                                    }
+
+                                    if ("STOP_MOT_LIST".equals(attrName)) {
+                                        if (locationType == LocationType.STATION)
+                                            products = parseProductList(attrValue);
                                     }
                                 }
                                 XmlPullUtil.skipExit(pp, "genAttrList");
@@ -594,17 +711,20 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         return result.get();
     }
 
-    protected NearbyLocationsResult mobileCoordRequest(final Set<LocationType> types, final Point coord,
-            final int maxDistance, final int maxStations) throws IOException {
+    protected NearbyLocationsResult mobileCoordRequest(
+            final Set<LocationType> types, final Point coord,
+            final int maxDistance, final int maxStations,
+            final Set<Product> reqProducts) throws IOException {
         final HttpUrl.Builder url = coordEndpoint.newBuilder();
         appendCoordRequestParameters(url, types, coord, maxDistance, maxStations);
+        appendProductParameters(url, reqProducts);
         final AtomicReference<NearbyLocationsResult> result = new AtomicReference<>();
 
         final HttpClient.Callback callback = (bodyPeek, body) -> {
             try {
                 final XmlPullParser pp = parserFactory.newPullParser();
                 pp.setInput(body.charStream());
-                final ResultHeader header = enterEfa(pp);
+                final ResultHeader header = enterEfa(pp, null);
 
                 XmlPullUtil.enter(pp, "ci");
 
@@ -623,7 +743,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                         else if ("POI_POINT".equals(type))
                             locationType = LocationType.POI;
                         else
-                            throw new IllegalStateException("unknown type: " + type);
+                            throw new InvalidDataException("unknown type: " + type);
 
                         final String id = XmlPullUtil.valueTag(pp, "id");
                         XmlPullUtil.valueTag(pp, "omc");
@@ -636,18 +756,23 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                         final String locationId = locationType == LocationType.STATION ? id : stateless;
                         final Point coord1 = parseCoord(XmlPullUtil.valueTag(pp, "c"));
 
-                        EnumSet<Product> products = null;
+                        Set<Product> products = null;
                         if (XmlPullUtil.optEnter(pp, "attrs")) {
                             while (XmlPullUtil.optEnter(pp, "attr")) {
                                 final String attrName = XmlPullUtil.valueTag(pp, "n");
                                 final String attrValue = XmlPullUtil.valueTag(pp, "v");
                                 XmlPullUtil.skipExit(pp, "attr");
 
-                                if ("STOP_MAJOR_MEANS".equals(attrName)) {
-                                    products = EnumSet.noneOf(Product.class);
-                                    final Product product = majorMeansToProduct(Integer.parseInt(attrValue));
-                                    if (product != null)
-                                        products.add(product);
+//                                if ("STOP_MAJOR_MEANS".equals(attrName)) {
+//                                    products = EnumSet.noneOf(Product.class);
+//                                    final Product product = majorMeansToProduct(Integer.parseInt(attrValue));
+//                                    if (product != null)
+//                                        products.add(product);
+//                                }
+
+                                if ("STOP_MOT_LIST".equals(attrName)) {
+                                    if (locationType == LocationType.STATION)
+                                        products = parseProductList(attrValue);
                                 }
                             }
                             XmlPullUtil.skipExit(pp, "attrs");
@@ -686,7 +811,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
     }
 
     private interface ProcessItdOdvCallback {
-        void location(String nameState, Location location, int matchQuality);
+        void location(String nameState, Location location, int matchQuality) throws ParserException;
     }
 
     private String processItdOdv(final XmlPullParser pp, final String expectedUsage,
@@ -695,7 +820,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
         final String usage = XmlPullUtil.attr(pp, "usage");
         if (expectedUsage != null && !usage.equals(expectedUsage))
-            throw new IllegalStateException("expecting <itdOdv usage=\"" + expectedUsage + "\" />");
+            throw new InvalidDataException("expecting <itdOdv usage=\"" + expectedUsage + "\" />");
 
         final String type = XmlPullUtil.attr(pp, "type");
 
@@ -723,7 +848,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         } else if ("notidentified".equals(nameState) || "empty".equals(nameState)) {
             XmlPullUtil.optSkip(pp, "odvNameElem");
         } else {
-            throw new RuntimeException("cannot handle nameState '" + nameState + "'");
+            throw new ParserException("cannot handle nameState '" + nameState + "'");
         }
 
         XmlPullUtil.optSkipMultiple(pp, "infoLink");
@@ -804,7 +929,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
         if ("stop".equals(type)) {
             if (id != null && !stateless.startsWith(id))
-                throw new RuntimeException("id mismatch: '" + id + "' vs '" + stateless + "'");
+                throw new InvalidDataException("id mismatch: '" + id + "' vs '" + stateless + "'");
             return new Location(LocationType.STATION, id != null ? id : stateless, coord,
                     locality != null ? locality : defaultPlace, objectName != null ? objectName : nameElem);
         } else if ("poi".equals(type)) {
@@ -818,7 +943,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
             } else if (coord != null) {
                 return new Location(LocationType.COORD, stateless, coord, null, null);
             } else {
-                throw new IllegalArgumentException("not enough data for type/anyType: " + type);
+                throw new InvalidDataException("not enough data for type/anyType: " + type);
             }
         } else if ("address".equals(type) || "singlehouse".equals(type)) {
             return new Location(LocationType.ADDRESS, stateless, coord, locality != null ? locality : defaultPlace,
@@ -835,7 +960,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         } else if ("coord".equals(type)) {
             return new Location(LocationType.ADDRESS, stateless, coord, defaultPlace, nameElem);
         } else {
-            throw new IllegalArgumentException("unknown type/anyType: " + type);
+            throw new InvalidDataException("unknown type/anyType: " + type);
         }
     }
 
@@ -863,18 +988,35 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
             return xmlCoordRequest(types, location.coord, maxDistance, maxLocations);
 
         if (location.type != LocationType.STATION)
-            throw new IllegalArgumentException("cannot handle: " + location.type);
+            throw new InvalidDataException("cannot handle: " + location.type);
 
         if (!location.hasId())
-            throw new IllegalArgumentException("at least one of stationId or lat/lon must be given");
+            throw new InvalidDataException("at least one of stationId or lat/lon must be given");
 
-        return nearbyStationsRequest(location.id, maxLocations);
+        return nearbyStationsRequest(location.id, maxLocations, products);
     }
 
-    private NearbyLocationsResult nearbyStationsRequest(final String stationId, final int maxLocations)
-            throws IOException {
+    protected NearbyLocationsResult queryNearbyLocationsMobile(
+            final Set<LocationType> types,
+            final Location location,
+            final EquivalentStationsMode equivsMode,
+            final int maxDistance,
+            final int maxLocations,
+            final Set<Product> products) throws IOException {
+        if (location.hasCoord())
+            return mobileCoordRequest(types, location.coord, maxDistance, maxLocations, products);
+
+        if (location.type != LocationType.STATION)
+            throw new IllegalArgumentException("cannot handle: " + location.type);
+
+        throw new IllegalArgumentException("station"); // TODO
+    }
+
+    private NearbyLocationsResult nearbyStationsRequest(
+            final String stationId, final int maxLocations,
+            final Set<Product> products) throws IOException {
         final HttpUrl.Builder url = departureMonitorEndpoint.newBuilder();
-        appendCommonRequestParams(url, "XML");
+        appendCommonRequestParams(url, "XML", true);
         url.addEncodedQueryParameter("type_dm", "stop");
         url.addEncodedQueryParameter("name_dm",
                 ParserUtils.urlEncode(normalizeStationId(stationId), requestUrlEncoding));
@@ -888,13 +1030,25 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         url.addEncodedQueryParameter("mergeDep", "1");
         url.addEncodedQueryParameter("useAllStops", "1");
         url.addEncodedQueryParameter("mode", "direct");
+        appendProductParameters(url, products);
         final AtomicReference<NearbyLocationsResult> result = new AtomicReference<>();
 
-        final HttpClient.Callback callback = (bodyPeek, body) -> {
+        httpClient.getInputStream((bodyPeek, body) -> {
             try {
                 final XmlPullParser pp = parserFactory.newPullParser();
-                pp.setInput(body.charStream());
-                final ResultHeader header = enterItdRequest(pp);
+                final Reader reader = body.charStream();
+
+//                final java.io.BufferedReader bufferedReader = new java.io.BufferedReader(reader);
+//                bufferedReader.mark(1000000);
+//                String s;
+//                final StringBuilder b = new StringBuilder();
+//                while ((s = bufferedReader.readLine()) != null) b.append(s);
+//                s = b.toString();
+//                bufferedReader.reset();
+//                pp.setInput(bufferedReader);
+                pp.setInput(reader);
+
+                final ResultHeader header = enterItdRequest(pp, null);
 
                 XmlPullUtil.enter(pp, "itdDepartureMonitorRequest");
 
@@ -906,7 +1060,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                         if ("identified".equals(nameState1)) ownStation.set(location);
                         else if ("assigned".equals(nameState1)) stations.add(location);
                     } else {
-                        throw new IllegalStateException("cannot handle: " + location.type);
+                        throw new InvalidDataException("cannot handle: " + location.type);
                     }
                 });
 
@@ -925,9 +1079,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
             } catch (final XmlPullParserException | ParserException x) {
                 throw new ParserException("cannot parse xml: " + bodyPeek, x);
             }
-        };
-
-        httpClient.getInputStream(callback, url.build(), httpReferer);
+        }, url.build(), httpReferer);
 
         return result.get();
     }
@@ -942,597 +1094,627 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
     private static final Pattern P_LINE_NUMBER = Pattern.compile("\\d+");
 
     protected Line parseLine(
-            final @Nullable String id, final @Nullable String network, final @Nullable String mot,
+            final @Nullable String id, final @Nullable String operator, final @Nullable String mot,
             @Nullable final String symbol, final @Nullable String name, final @Nullable String longName,
-            final @Nullable String trainType, final @Nullable String trainNum, final @Nullable String trainName) {
+            final @Nullable String trainType, final @Nullable String trainNum, final @Nullable String trainName
+    ) throws ParserException {
         final String trainNumStr = Objects.toString(trainNum, "");
         if (mot == null) {
             if (trainName != null) {
                 final String str = Objects.toString(name, "");
                 if (trainName.equals("S-Bahn"))
-                    return new Line(id, network, Product.SUBURBAN_TRAIN, str);
+                    return newLine(id, operator, Product.SUBURBAN_TRAIN, str);
                 if (trainName.equals("U-Bahn"))
-                    return new Line(id, network, Product.SUBWAY, str);
+                    return newLine(id, operator, Product.SUBWAY, str);
                 if (trainName.equals("Straßenbahn"))
-                    return new Line(id, network, Product.TRAM, str);
+                    return newLine(id, operator, Product.TRAM, str);
                 if (trainName.equals("Badner Bahn"))
-                    return new Line(id, network, Product.TRAM, str);
+                    return newLine(id, operator, Product.TRAM, str);
                 if (trainName.equals("Stadtbus"))
-                    return new Line(id, network, Product.BUS, str);
+                    return newLine(id, operator, Product.BUS, str);
                 if (trainName.equals("Citybus"))
-                    return new Line(id, network, Product.BUS, str);
+                    return newLine(id, operator, Product.BUS, str);
                 if (trainName.equals("Regionalbus"))
-                    return new Line(id, network, Product.BUS, str);
+                    return newLine(id, operator, Product.BUS, str);
                 if (trainName.equals("ÖBB-Postbus"))
-                    return new Line(id, network, Product.BUS, str);
+                    return newLine(id, operator, Product.BUS, str);
                 if (trainName.equals("Autobus"))
-                    return new Line(id, network, Product.BUS, str);
+                    return newLine(id, operator, Product.BUS, str);
                 if (trainName.equals("Discobus"))
-                    return new Line(id, network, Product.BUS, str);
+                    return newLine(id, operator, Product.BUS, str);
                 if (trainName.equals("Nachtbus"))
-                    return new Line(id, network, Product.BUS, str);
+                    return newLine(id, operator, Product.BUS, str);
                 if (trainName.equals("Anrufsammeltaxi"))
-                    return new Line(id, network, Product.BUS, str);
+                    return newLine(id, operator, Product.BUS, str);
                 if (trainName.equals("Ersatzverkehr"))
-                    return new Line(id, network, Product.BUS, str);
+                    return newLine(id, operator, Product.BUS, str);
                 if (trainName.equals("Vienna Airport Lines"))
-                    return new Line(id, network, Product.BUS, str);
+                    return newLine(id, operator, Product.BUS, str);
             }
         } else if ("0".equals(mot)) {
             if (("EC".equals(trainType) || "EuroCity".equals(trainName) || "Eurocity".equals(trainName))
                     && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "EC" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "EC" + trainNumStr);
             if (("ECE".equals(trainType) || "Eurocity-Express".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "ECE" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "ECE" + trainNumStr);
             if (("EN".equals(trainType) || "EuroNight".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "EN" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "EN" + trainNumStr);
             if (("IC".equals(trainType) || "IC".equals(trainName) || "InterCity".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "IC" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "IC" + trainNumStr);
             if ("IC21".equals(trainNum) && trainName == null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, trainNum);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, trainNum);
             if ("IC40".equals(trainNum) && trainName == null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, trainNum);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, trainNum);
             if (("ICE".equals(trainType) || "ICE".equals(trainName) || "Intercity-Express".equals(trainName))
                     && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "ICE" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "ICE" + trainNumStr);
             if (("ICN".equals(trainType) || "InterCityNight".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "ICN" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "ICN" + trainNumStr);
             if (("X".equals(trainType) || "InterConnex".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "X" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "X" + trainNumStr);
             if (("CNL".equals(trainType) || "CityNightLine".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "CNL" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "CNL" + trainNumStr);
             if (("THA".equals(trainType) || "Thalys".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "THA" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "THA" + trainNumStr);
             if ("RHI".equals(trainType) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "RHI" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "RHI" + trainNumStr);
             if (("TGV".equals(trainType) || "TGV".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "TGV" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "TGV" + trainNumStr);
             if ("TGD".equals(trainType) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "TGD" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "TGD" + trainNumStr);
             if ("INZ".equals(trainType) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "INZ" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "INZ" + trainNumStr);
             if (("RJ".equals(trainType) || "railjet".equals(trainName)))
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "RJ" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "RJ" + trainNumStr);
             if (("RJX".equals(trainType) || "railjet xpress".equals(trainName)))
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "RJX" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "RJX" + trainNumStr);
             if (("WB".equals(trainType) || "WESTbahn".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "WB" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "WB" + trainNumStr);
             if (("HKX".equals(trainType) || "Hamburg-Köln-Express".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "HKX" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "HKX" + trainNumStr);
             if ("INT".equals(trainType) && trainNum != null) // SVV, VAGFR
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "INT" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "INT" + trainNumStr);
             if (("SC".equals(trainType) || "SC Pendolino".equals(trainName)) && trainNum != null) // SuperCity
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "SC" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "SC" + trainNumStr);
             if ("DRF".equals(trainType) && trainNum != null) // DRF is Flix-Train, report as FLX
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "FLX" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "FLX" + trainNumStr);
             if ("ECB".equals(trainType) && trainNum != null) // EC, Verona-München
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "ECB" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "ECB" + trainNumStr);
             if ("ES".equals(trainType) && trainNum != null) // Eurostar Italia
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "ES" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "ES" + trainNumStr);
             if (("EST".equals(trainType) || "EUROSTAR".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "EST" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "EST" + trainNumStr);
             if ("EIC".equals(trainType) && trainNum != null) // Ekspres InterCity, Polen
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "EIC" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "EIC" + trainNumStr);
             if ("MT".equals(trainType) && "Schnee-Express".equals(trainName) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "MT" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "MT" + trainNumStr);
             if (("TLK".equals(trainType) || "Tanie Linie Kolejowe".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "TLK" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "TLK" + trainNumStr);
             if ("DNZ".equals(trainType) && trainNum != null) // Nacht-Schnellzug
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "DNZ" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "DNZ" + trainNumStr);
             if ("AVE".equals(trainType) && trainNum != null) // klimatisierter Hochgeschwindigkeitszug
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "DNZ" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "DNZ" + trainNumStr);
             if ("ARC".equals(trainType) && trainNum != null) // Arco/Alvia/Avant (Renfe), Spanien
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "ARC" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "ARC" + trainNumStr);
             if ("HOT".equals(trainType) && trainNum != null) // Spanien, Nacht
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "HOT" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "HOT" + trainNumStr);
             if ("LCM".equals(trainType) && "Locomore".equals(trainName) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "LCM" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "LCM" + trainNumStr);
             if ("Locomore".equals(longName))
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "LOC" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "LOC" + trainNumStr);
             if ("NJ".equals(trainType) && trainNum != null) // NightJet
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "NJ" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "NJ" + trainNumStr);
             if ("FLX".equals(trainType) && "FlixTrain".equals(trainName) && trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "FLX" + trainNumStr);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, "FLX" + trainNumStr);
 
             if ("IR".equals(trainType) || "Interregio".equals(trainName) || "InterRegio".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "IR" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "IR" + trainNumStr);
             if ("IR13".equals(trainNum) && trainName == null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, trainNum);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, trainNum);
             if ("IR36".equals(trainNum) && trainName == null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, trainNum);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, trainNum);
             if ("IR37".equals(trainNum) && trainName == null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, trainNum);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, trainNum);
             if ("IR75".equals(trainNum) && trainName == null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, trainNum);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, trainNum);
             if ("IRE".equals(trainType) || "Interregio-Express".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "IRE" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "IRE" + trainNumStr);
             if (trainType == null && trainNum != null && P_LINE_IRE.matcher(trainNum).matches())
-                return new Line(id, network, Product.REGIONAL_TRAIN, trainNum);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, trainNum);
             if ("RE".equals(trainType) || "Regional-Express".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "RE" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "RE" + trainNumStr);
             if ("RE".equals(trainNum) && trainName == null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "RE");
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "RE");
             if (trainType == null && trainNum != null && P_LINE_RE.matcher(trainNum).matches())
-                return new Line(id, network, Product.REGIONAL_TRAIN, trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, trainNumStr);
             if ("RE3 / RB30".equals(trainNum) && trainType == null && trainName == null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "RE3/RB30");
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "RE3/RB30");
             if ("Regionalexpress".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, symbol);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, symbol);
             if ("R-Bahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, symbol);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, symbol);
             if ("RE1 (RRX)".equals(trainNum))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "RE1");
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "RE1");
             if ("RE5 (RRX)".equals(trainNum))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "RE5");
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "RE5");
             if ("RE6 (RRX)".equals(trainNum))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "RE6");
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "RE6");
             if ("RE11 (RRX)".equals(trainNum))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "RE11");
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "RE11");
             if ("RB-Bahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, symbol);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, symbol);
             if (trainType == null && "RB67/71".equals(trainNum))
-                return new Line(id, network, Product.REGIONAL_TRAIN, trainNum);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, trainNum);
             if (trainType == null && "RB65/68".equals(trainNum))
-                return new Line(id, network, Product.REGIONAL_TRAIN, trainNum);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, trainNum);
             if ("RE-Bahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, symbol);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, symbol);
             if ("REX".equals(trainType)) // RegionalExpress, Österreich
-                return new Line(id, network, Product.REGIONAL_TRAIN, "REX" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "REX" + trainNumStr);
             if (("RB".equals(trainType) || "Regionalbahn".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "RB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "RB" + trainNumStr);
             if ("RB".equals(trainNum) && trainName == null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "RB");
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "RB");
             if (trainType == null && trainNum != null && P_LINE_RB.matcher(trainNum).matches())
-                return new Line(id, network, Product.REGIONAL_TRAIN, trainNum);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, trainNum);
             if ("Abellio-Zug".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, symbol);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, symbol);
             if ("Westfalenbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, symbol);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, symbol);
             if ("Chiemseebahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, symbol);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, symbol);
             if ("R".equals(trainType) || "Regionalzug".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "R" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "R" + trainNumStr);
             if (trainType == null && trainNum != null && P_LINE_R.matcher(trainNum).matches())
-                return new Line(id, network, Product.REGIONAL_TRAIN, trainNum);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, trainNum);
             if ("D".equals(trainType) || "Schnellzug".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "D" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "D" + trainNumStr);
             if ("E".equals(trainType) || "Eilzug".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "E" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "E" + trainNumStr);
             if ("WFB".equals(trainType) || "WestfalenBahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "WFB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "WFB" + trainNumStr);
             if (("NWB".equals(trainType) || "NordWestBahn".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "NWB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "NWB" + trainNumStr);
             if ("WES".equals(trainType) || "Westbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "WES" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "WES" + trainNumStr);
             if ("ERB".equals(trainType) || "eurobahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "ERB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "ERB" + trainNumStr);
             if ("CAN".equals(trainType) || "cantus Verkehrsgesellschaft".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "CAN" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "CAN" + trainNumStr);
             if ("HEX".equals(trainType) || "Veolia Verkehr Sachsen-Anhalt".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "HEX" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "HEX" + trainNumStr);
             if ("EB".equals(trainType) || "Erfurter Bahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "EB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "EB" + trainNumStr);
             if ("Erfurter Bahn".equals(longName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "EB");
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "EB");
             if ("EBx".equals(trainType) || "Erfurter Bahn Express".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "EBx" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "EBx" + trainNumStr);
             if ("Erfurter Bahn Express".equals(longName) && symbol == null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "EBx");
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "EBx");
             if ("MR".equals(trainType) && "Märkische Regiobahn".equals(trainName) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "MR" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "MR" + trainNumStr);
             if ("MRB".equals(trainType) || "Mitteldeutsche Regiobahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "MRB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "MRB" + trainNumStr);
             if ("MRB26".equals(trainNum) && trainType == null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, trainNum);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, trainNum);
             if ("ABR".equals(trainType) || "ABELLIO Rail NRW GmbH".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "ABR" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "ABR" + trainNumStr);
             if ("NEB".equals(trainType) || "NEB Niederbarnimer Eisenbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "NEB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "NEB" + trainNumStr);
             if ("OE".equals(trainType) || "Ostdeutsche Eisenbahn GmbH".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "OE" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "OE" + trainNumStr);
             if ("Ostdeutsche Eisenbahn GmbH".equals(longName) && symbol == null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "OE");
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "OE");
             if ("ODE".equals(trainType) && symbol != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, symbol);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, symbol);
             if ("OLA".equals(trainType) || "Ostseeland Verkehr GmbH".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "OLA" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "OLA" + trainNumStr);
             if ("UBB".equals(trainType) || "Usedomer Bäderbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "UBB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "UBB" + trainNumStr);
             if ("EVB".equals(trainType) || "ELBE-WESER GmbH".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "EVB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "EVB" + trainNumStr);
             if ("RTB".equals(trainType) || "Rurtalbahn GmbH".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "RTB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "RTB" + trainNumStr);
             if ("STB".equals(trainType) || "Süd-Thüringen-Bahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "STB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "STB" + trainNumStr);
             if ("HTB".equals(trainType) || "Hellertalbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "HTB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "HTB" + trainNumStr);
             if ("VBG".equals(trainType) || "Vogtlandbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "VBG" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "VBG" + trainNumStr);
             if ("CB".equals(trainType) || "City-Bahn Chemnitz".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "CB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "CB" + trainNumStr);
             if (trainType == null && ("C11".equals(trainNum) || "C13".equals(trainNum) || "C14".equals(trainNum)
                     || "C15".equals(trainNum)))
-                return new Line(id, network, Product.REGIONAL_TRAIN, trainNum);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, trainNum);
             if ("CB523".equals(trainNum))
-                return new Line(id, network, Product.REGIONAL_TRAIN, trainNum);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, trainNum);
             if ("VEC".equals(trainType) || "vectus Verkehrsgesellschaft".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "VEC" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "VEC" + trainNumStr);
             if ("HzL".equals(trainType) || "Hohenzollerische Landesbahn AG".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "HzL" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "HzL" + trainNumStr);
             if ("SBB".equals(trainType) || "SBB GmbH".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "SBB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "SBB" + trainNumStr);
             if ("MBB".equals(trainType) || "Mecklenburgische Bäderbahn Molli".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "MBB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "MBB" + trainNumStr);
             if ("OS".equals(trainType)) // Osobní vlak
-                return new Line(id, network, Product.REGIONAL_TRAIN, "OS" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "OS" + trainNumStr);
             if ("SP".equals(trainType) || "Sp".equals(trainType)) // Spěšný vlak
-                return new Line(id, network, Product.REGIONAL_TRAIN, "SP" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "SP" + trainNumStr);
             if ("Dab".equals(trainType) || "Daadetalbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "Dab" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "Dab" + trainNumStr);
             if ("FEG".equals(trainType) || "Freiberger Eisenbahngesellschaft".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "FEG" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "FEG" + trainNumStr);
             if ("ARR".equals(trainType) || "ARRIVA".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "ARR" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "ARR" + trainNumStr);
             if ("HSB".equals(trainType) || "Harzer Schmalspurbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "HSB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "HSB" + trainNumStr);
             if ("ALX".equals(trainType) || "alex - Länderbahn und Vogtlandbahn GmbH".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "ALX" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "ALX" + trainNumStr);
             if ("EX".equals(trainType) || "Fatra".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "EX" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "EX" + trainNumStr);
             if ("ME".equals(trainType) || "metronom".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "ME" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "ME" + trainNumStr);
             if ("metronom".equals(longName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "ME");
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "ME");
             if ("MEr".equals(trainType))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "MEr" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "MEr" + trainNumStr);
             if ("AKN".equals(trainType) || "AKN Eisenbahn AG".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "AKN" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "AKN" + trainNumStr);
             if ("SOE".equals(trainType) || "Sächsisch-Oberlausitzer Eisenbahngesellschaft".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "SOE" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "SOE" + trainNumStr);
             if ("VIA".equals(trainType) || "VIAS GmbH".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "VIA" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "VIA" + trainNumStr);
             if ("BRB".equals(trainType) || "Bayerische Regiobahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "BRB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "BRB" + trainNumStr);
             if ("BLB".equals(trainType) || "Berchtesgadener Land Bahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "BLB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "BLB" + trainNumStr);
             if ("HLB".equals(trainType) || "Hessische Landesbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "HLB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "HLB" + trainNumStr);
             if ("NOB".equals(trainType) || "NordOstseeBahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "NOB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "NOB" + trainNumStr);
             if ("NBE".equals(trainType) || "Nordbahn Eisenbahngesellschaft".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "NBE" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "NBE" + trainNumStr);
             if ("VEN".equals(trainType) || "Rhenus Veniro".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "VEN" + trainType);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "VEN" + trainType);
             if ("DPN".equals(trainType) || "Nahreisezug".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "DPN" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "DPN" + trainNumStr);
             if ("RBG".equals(trainType) || "Regental Bahnbetriebs GmbH".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "RBG" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "RBG" + trainNumStr);
             if ("BOB".equals(trainType) || "Bodensee-Oberschwaben-Bahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "BOB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "BOB" + trainNumStr);
             if ("VE".equals(trainType) || "Vetter".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "VE" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "VE" + trainNumStr);
             if ("SDG".equals(trainType) || "SDG Sächsische Dampfeisenbahngesellschaft mbH".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "SDG" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "SDG" + trainNumStr);
             if ("PRE".equals(trainType) || "Pressnitztalbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "PRE" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "PRE" + trainNumStr);
             if ("VEB".equals(trainType) || "Vulkan-Eifel-Bahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "VEB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "VEB" + trainNumStr);
             if ("neg".equals(trainType) || "Norddeutsche Eisenbahn Gesellschaft".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "neg" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "neg" + trainNumStr);
             if ("AVG".equals(trainType) || "Felsenland-Express".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "AVG" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "AVG" + trainNumStr);
             if ("P".equals(trainType) || "BayernBahn Betriebs-GmbH".equals(trainName)
                     || "Brohltalbahn".equals(trainName) || "Kasbachtalbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "P" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "P" + trainNumStr);
             if ("SBS".equals(trainType) || "Städtebahn Sachsen".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "SBS" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "SBS" + trainNumStr);
             if ("SES".equals(trainType) || "Städteexpress Sachsen".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "SES" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "SES" + trainNumStr);
             if ("SB-".equals(trainType)) // Städtebahn Sachsen
-                return new Line(id, network, Product.REGIONAL_TRAIN, "SB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "SB" + trainNumStr);
             if ("ag".equals(trainType)) // agilis
-                return new Line(id, network, Product.REGIONAL_TRAIN, "ag" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "ag" + trainNumStr);
             if ("agi".equals(trainType) || "agilis".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "agi" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "agi" + trainNumStr);
             if ("as".equals(trainType) || "agilis-Schnellzug".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "as" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "as" + trainNumStr);
             if ("TLX".equals(trainType) || "TRILEX".equals(trainName)) // Trilex (Vogtlandbahn)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "TLX" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "TLX" + trainNumStr);
             if ("MSB".equals(trainType) || "Mainschleifenbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "MSB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "MSB" + trainNumStr);
             if ("BE".equals(trainType) || "Bentheimer Eisenbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "BE" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "BE" + trainNumStr);
             if ("erx".equals(trainType) || "erixx - Der Heidesprinter".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "erx" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "erx" + trainNumStr);
             if (("ERX".equals(trainType) || "Erixx".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "ERX" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "ERX" + trainNumStr);
             if ("SWE".equals(trainType) || "Südwestdeutsche Verkehrs-AG".equals(trainName) || "Südwestdeutsche Landesverkehrs-AG".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "SWE" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "SWE" + trainNumStr);
             if ("SWEG-Zug".equals(trainName)) // Südwestdeutschen Verkehrs-Aktiengesellschaft
-                return new Line(id, network, Product.REGIONAL_TRAIN, "SWEG" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "SWEG" + trainNumStr);
             if (longName != null && longName.startsWith("SWEG-Zug"))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "SWEG" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "SWEG" + trainNumStr);
             if ("EGP Eisenbahngesellschaft Potsdam".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "EGP" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "EGP" + trainNumStr);
             if ("ÖBB".equals(trainType) || "ÖBB".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "ÖBB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "ÖBB" + trainNumStr);
             if ("CAT".equals(trainType)) // City Airport Train Wien
-                return new Line(id, network, Product.REGIONAL_TRAIN, "CAT" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "CAT" + trainNumStr);
             if ("DZ".equals(trainType) || "Dampfzug".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "DZ" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "DZ" + trainNumStr);
             if ("CD".equals(trainType)) // Tschechien
-                return new Line(id, network, Product.REGIONAL_TRAIN, "CD" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "CD" + trainNumStr);
             if ("VR".equals(trainType)) // Polen
-                return new Line(id, network, Product.REGIONAL_TRAIN, symbol);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, symbol);
             if ("PR".equals(trainType)) // Polen
-                return new Line(id, network, Product.REGIONAL_TRAIN, symbol);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, symbol);
             if ("KD".equals(trainType)) // Koleje Dolnośląskie (Niederschlesische Eisenbahn)
-                return new Line(id, network, Product.REGIONAL_TRAIN, symbol);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, symbol);
             if ("Koleje Dolnoslaskie".equals(trainName) && symbol != null) // Koleje Dolnośląskie
-                return new Line(id, network, Product.REGIONAL_TRAIN, symbol);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, symbol);
             if ("OO".equals(trainType) || "Ordinary passenger (o.pas.)".equals(trainName)) // GB
-                return new Line(id, network, Product.REGIONAL_TRAIN, "OO" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "OO" + trainNumStr);
             if ("XX".equals(trainType) || "Express passenger    (ex.pas.)".equals(trainName)) // GB
-                return new Line(id, network, Product.REGIONAL_TRAIN, "XX" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "XX" + trainNumStr);
             if ("XZ".equals(trainType) || "Express passenger sleeper".equals(trainName)) // GB
-                return new Line(id, network, Product.REGIONAL_TRAIN, "XZ" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "XZ" + trainNumStr);
             if ("ATB".equals(trainType)) // Autoschleuse Tauernbahn
-                return new Line(id, network, Product.REGIONAL_TRAIN, "ATB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "ATB" + trainNumStr);
             if ("ATZ".equals(trainType)) // Autozug
-                return new Line(id, network, Product.REGIONAL_TRAIN, "ATZ" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "ATZ" + trainNumStr);
             if ("AZ".equals(trainType) || "Auto-Zug".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "AZ" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "AZ" + trainNumStr);
             if ("AZS".equals(trainType) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "AZS" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "AZS" + trainNumStr);
             if ("DWE".equals(trainType) || "Dessau-Wörlitzer Eisenbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "DWE" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "DWE" + trainNumStr);
             if ("KTB".equals(trainType) || "Kandertalbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "KTB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "KTB" + trainNumStr);
             if ("CBC".equals(trainType) || "CBC".equals(trainName)) // City-Bahn Chemnitz
-                return new Line(id, network, Product.REGIONAL_TRAIN, "CBC" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "CBC" + trainNumStr);
             if ("Bernina Express".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, trainNumStr);
             if ("STR".equals(trainType)) // Harzquerbahn, Nordhausen
-                return new Line(id, network, Product.REGIONAL_TRAIN, "STR" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "STR" + trainNumStr);
             if ("EXT".equals(trainType) || "Extrazug".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "EXT" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "EXT" + trainNumStr);
             if ("Heritage Railway".equals(trainName)) // GB
-                return new Line(id, network, Product.REGIONAL_TRAIN, symbol);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, symbol);
             if ("WTB".equals(trainType) || "Wutachtalbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "WTB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "WTB" + trainNumStr);
             if ("DB".equals(trainType) || "DB Regio".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "DB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "DB" + trainNumStr);
             if ("M".equals(trainType) && "Meridian".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "M" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "M" + trainNumStr);
             if ("M".equals(trainType) && "Messezug".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "M" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "M" + trainNumStr);
             if ("EZ".equals(trainType)) // ÖBB Erlebniszug
-                return new Line(id, network, Product.REGIONAL_TRAIN, "EZ" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "EZ" + trainNumStr);
             if ("DPF".equals(trainType))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "DPF" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "DPF" + trainNumStr);
             if ("WBA".equals(trainType) || "Waldbahn".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "WBA" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "WBA" + trainNumStr);
             if ("ÖB".equals(trainType) && "Öchsle-Bahn-Betriebsgesellschaft mbH".equals(trainName) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "ÖB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "ÖB" + trainNumStr);
             if ("ÖBA".equals(trainType) && trainNum != null) // Eisenbahn-Betriebsgesellschaft Ochsenhausen
-                return new Line(id, network, Product.REGIONAL_TRAIN, "ÖBA" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "ÖBA" + trainNumStr);
             if (("UEF".equals(trainType) || "Ulmer Eisenbahnfreunde".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "UEF" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "UEF" + trainNumStr);
             if (("DBG".equals(trainType) || "Döllnitzbahn".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "DBG" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "DBG" + trainNumStr);
             if (("TL".equals(trainType) || "TL".equals(trainName) || "Trilex".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "TL" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "TL" + trainNumStr);
             if (("OPB".equals(trainType) || "oberpfalzbahn".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "OPB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "OPB" + trainNumStr);
             if (("OPX".equals(trainType) || "oberpfalz-express".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "OPX" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "OPX" + trainNumStr);
             if (("LEO".equals(trainType) || "Chiemgauer Lokalbahn".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "LEO" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "LEO" + trainNumStr);
             if (("VAE".equals(trainType) || "Voralpen-Express".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "VAE" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "VAE" + trainNumStr);
             if (("V6".equals(trainType) || "vlexx".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "vlexx" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "vlexx" + trainNumStr);
             if (("ARZ".equals(trainType) || "Autoreisezug".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "ARZ" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "ARZ" + trainNumStr);
             if ("RR".equals(trainType))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "RR" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "RR" + trainNumStr);
             if (("TER".equals(trainType) || "Train Express Regional".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "TER" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "TER" + trainNumStr);
             if (("ENO".equals(trainType) || "enno".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "ENO" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "ENO" + trainNumStr);
             if ("enno".equals(longName) && symbol == null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "enno");
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "enno");
             if (("PLB".equals(trainType) || "Pinzgauer Lokalbahn".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "PLB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "PLB" + trainNumStr);
             if (("NX".equals(trainType) || "National Express".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "NX" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "NX" + trainNumStr);
             if (("SE".equals(trainType) || "ABELLIO Rail Mitteldeutschland GmbH".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "SE" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "SE" + trainNumStr);
             if (("DNA".equals(trainType) && trainNum != null)) // Dieselnetz Augsburg
-                return new Line(id, network, Product.REGIONAL_TRAIN, "DNA" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "DNA" + trainNumStr);
             if ("Dieselnetz".equals(trainType) && "Augsburg".equals(trainNum))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "DNA");
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "DNA");
             if (("SAB".equals(trainType) || "Schwäbische Alb-Bahn".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "SAB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "SAB" + trainNumStr);
             if (symbol != null && P_LINE_MEX.matcher(symbol).matches()) // Metropolexpress
-                return new Line(id, network, Product.REGIONAL_TRAIN, symbol);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, symbol);
             if (trainType == null && trainNum != null && P_LINE_MEX.matcher(trainNum).matches()) // Metropolexpress
-                return new Line(id, network, Product.REGIONAL_TRAIN, trainNum);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, trainNum);
             if ("FEX".equals(trainNum))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "FEX");
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "FEX");
             if (("FEX".equals(trainType) || "Flughafen-Express".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "FEX" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "FEX" + trainNumStr);
 
             if (("BSB".equals(trainType) || "Breisgau-S-Bahn Gmbh".equals(trainName)) && trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "BSB" + trainNumStr);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "BSB" + trainNumStr);
             if ("BSB-Zug".equals(trainName) && trainNum != null) // Breisgau-S-Bahn
-                return new Line(id, network, Product.SUBURBAN_TRAIN, trainNum);
+                return newLine(id, operator, Product.SUBURBAN_TRAIN, trainNum);
             if ("BSB-Zug".equals(trainName) && trainNum == null)
-                return new Line(id, network, Product.SUBURBAN_TRAIN, "BSB");
+                return newLine(id, operator, Product.SUBURBAN_TRAIN, "BSB");
             if (longName != null && longName.startsWith("BSB-Zug"))
-                return new Line(id, network, Product.SUBURBAN_TRAIN, "BSB" + trainNumStr);
+                return newLine(id, operator, Product.SUBURBAN_TRAIN, "BSB" + trainNumStr);
             if ("RSB".equals(trainType)) // Regionalschnellbahn, Wien
-                return new Line(id, network, Product.SUBURBAN_TRAIN, "RSB" + trainNumStr);
+                return newLine(id, operator, Product.SUBURBAN_TRAIN, "RSB" + trainNumStr);
             if ("RS18".equals(trainNum) && trainType == null) // Nahverkehrszug Maastricht - Valkenburg - Heerlen
-                return new Line(id, network, Product.SUBURBAN_TRAIN, "RS18");
+                return newLine(id, operator, Product.SUBURBAN_TRAIN, "RS18");
             if ("RER".equals(trainName) && symbol != null && symbol.length() == 1) // Réseau Express Régional
-                return new Line(id, network, Product.SUBURBAN_TRAIN, symbol);
+                return newLine(id, operator, Product.SUBURBAN_TRAIN, symbol);
             if ("S".equals(trainType))
-                return new Line(id, network, Product.SUBURBAN_TRAIN, "S" + trainNumStr);
+                return newLine(id, operator, Product.SUBURBAN_TRAIN, "S" + trainNumStr);
             if ("S-Bahn".equals(trainName))
-                return new Line(id, network, Product.SUBURBAN_TRAIN, "S" + trainNumStr);
+                return newLine(id, operator, Product.SUBURBAN_TRAIN, "S" + trainNumStr);
             if ("RS".equals(trainType) && trainNum != null) // Regio S-Bahn
-                return new Line(id, network, Product.SUBURBAN_TRAIN, "RS" + trainNumStr);
+                return newLine(id, operator, Product.SUBURBAN_TRAIN, "RS" + trainNumStr);
 
             if ("RT".equals(trainType) || "RegioTram".equals(trainName))
-                return new Line(id, network, Product.TRAM, "RT" + trainNumStr);
+                return newLine(id, operator, Product.TRAM, "RT" + trainNumStr);
             if ("RT4".equals(symbol) && trainType == null)
-                return new Line(id, network, Product.TRAM, "RT4");
+                return newLine(id, operator, Product.TRAM, "RT4");
             if ("RT5".equals(symbol) && trainType == null)
-                return new Line(id, network, Product.TRAM, "RT5");
+                return newLine(id, operator, Product.TRAM, "RT5");
 
             if ("Bus".equals(trainType) && trainNum != null)
-                return new Line(id, network, Product.BUS, trainNum);
+                return newLine(id, operator, Product.BUS, trainNum);
             if ("Bus".equals(longName) && symbol == null)
-                return new Line(id, network, Product.BUS, longName);
+                return newLine(id, operator, Product.BUS, longName);
             if ("SEV".equals(trainType) || "SEV".equals(trainNum) || "SEV".equals(trainName) || "SEV".equals(symbol)
                     || "BSV".equals(trainType) || "Ersatzverkehr".equals(trainName)
                     || "Schienenersatzverkehr".equals(trainName))
-                return new Line(id, network, Product.BUS, "SEV" + trainNumStr);
+                return newLine(id, operator, Product.BUS, "SEV" + trainNumStr);
             if ("Bus replacement".equals(trainName)) // GB
-                return new Line(id, network, Product.BUS, "BR");
+                return newLine(id, operator, Product.BUS, "BR");
             if ("BR".equals(trainType) && trainName != null && trainName.startsWith("Bus")) // GB
-                return new Line(id, network, Product.BUS, "BR" + trainNumStr);
+                return newLine(id, operator, Product.BUS, "BR" + trainNumStr);
             if ("EXB".equals(trainType) && trainNum != null)
-                return new Line(id, network, Product.BUS, "EXB" + trainNumStr);
+                return newLine(id, operator, Product.BUS, "EXB" + trainNumStr);
 
             if ("GB".equals(trainType)) // Gondelbahn
-                return new Line(id, network, Product.CABLECAR, "GB" + trainNumStr);
+                return newLine(id, operator, Product.CABLECAR, "GB" + trainNumStr);
             if ("SB".equals(trainType)) // Seilbahn
-                return new Line(id, network, Product.SUBURBAN_TRAIN, "SB" + trainNumStr);
+                return newLine(id, operator, Product.SUBURBAN_TRAIN, "SB" + trainNumStr);
 
             if ("Zug".equals(trainName) && symbol != null)
-                return new Line(id, network, null, symbol);
+                return newLine(id, operator, null, symbol);
             if ("Zug".equals(longName) && symbol == null)
-                return new Line(id, network, null, "Zug");
+                return newLine(id, operator, null, "Zug");
             if ("Zuglinie".equals(trainName) && symbol != null)
-                return new Line(id, network, null, symbol);
+                return newLine(id, operator, null, symbol);
             if ("ZUG".equals(trainType) && trainNum != null)
-                return new Line(id, network, null, trainNum);
+                return newLine(id, operator, null, trainNum);
             if (symbol != null && P_LINE_NUMBER.matcher(symbol).matches() && trainType == null && trainName == null)
-                return new Line(id, network, null, symbol);
+                return newLine(id, operator, null, symbol);
             if ("N".equals(trainType) && trainName == null && symbol == null)
-                return new Line(id, network, null, "N" + trainNumStr);
+                return newLine(id, operator, null, "N" + trainNumStr);
             if ("Train".equals(trainName))
-                return new Line(id, network, null, null);
+                return newLine(id, operator, null, null);
             if ("PPN".equals(trainType) && "Osobowy".equals(trainName) && trainNum != null)
-                return new Line(id, network, null, "PPN" + trainNumStr);
+                return newLine(id, operator, null, "PPN" + trainNumStr);
 
             // generic
             if (trainName != null && trainType == null && trainNum == null)
-                return new Line(id, network, null, trainName);
+                return newLine(id, operator, null, trainName);
             if (trainName == null && trainType == null && trainNum != null)
-                return new Line(id, network, null, trainNum);
+                return newLine(id, operator, null, trainNum);
             if (trainName == null && trainType == null && trainNum == null)
-                return new Line(id, network, null, "???");
+                return newLine(id, operator, null, "???");
         } else if ("1".equals(mot)) {
             if (symbol != null)
-                return new Line(id, network, Product.SUBURBAN_TRAIN, symbol);
+                return newLine(id, operator, Product.SUBURBAN_TRAIN, symbol);
             if (name != null && P_LINE_S.matcher(name).matches())
-                return new Line(id, network, Product.SUBURBAN_TRAIN, name);
+                return newLine(id, operator, Product.SUBURBAN_TRAIN, name);
             if ("S-Bahn".equals(trainName))
-                return new Line(id, network, Product.SUBURBAN_TRAIN, "S" + trainNumStr);
+                return newLine(id, operator, Product.SUBURBAN_TRAIN, "S" + trainNumStr);
             if (symbol != null && symbol.equals(name)) {
                 final Matcher m = P_LINE_S_DB.matcher(symbol);
                 if (m.matches())
-                    return new Line(id, network, Product.SUBURBAN_TRAIN, m.group(1));
+                    return newLine(id, operator, Product.SUBURBAN_TRAIN, m.group(1));
             }
             if ("REX".equals(trainType))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "REX" + trainNumStr);
-            return new Line(id, network, Product.SUBURBAN_TRAIN, ParserUtils.firstNotEmpty(symbol, name));
+                return newLine(id, operator, Product.REGIONAL_TRAIN, "REX" + trainNumStr);
+            return newLine(id, operator, Product.SUBURBAN_TRAIN, ParserUtils.firstNotEmpty(symbol, name));
         } else if ("2".equals(mot)) {
-            return new Line(id, network, Product.SUBWAY, name);
+            return newLine(id, operator, Product.SUBWAY, name);
         } else if ("3".equals(mot) || "4".equals(mot)) {
-            return new Line(id, network, Product.TRAM, name);
+            return newLine(id, operator, Product.TRAM, name);
         } else if ("5".equals(mot) || "6".equals(mot) || "7".equals(mot)) {
             if ("Schienenersatzverkehr".equals(name))
-                return new Line(id, network, Product.BUS, "SEV");
-            return new Line(id, network, Product.BUS, name);
+                return newLine(id, operator, Product.BUS, "SEV");
+            return newLine(id, operator, Product.BUS, name);
         } else if ("8".equals(mot)) {
-            return new Line(id, network, Product.CABLECAR, name);
+            return newLine(id, operator, Product.CABLECAR, name);
         } else if ("9".equals(mot)) {
-            return new Line(id, network, Product.FERRY, name);
+            return newLine(id, operator, Product.FERRY, name);
         } else if ("10".equals(mot)) {
-            return new Line(id, network, Product.ON_DEMAND, name);
+            return newLine(id, operator, Product.ON_DEMAND, name);
         } else if ("11".equals(mot)) {
-            return new Line(id, network, null, ParserUtils.firstNotEmpty(symbol, name));
+            return newLine(id, operator, null, ParserUtils.firstNotEmpty(symbol, name));
         } else if ("12".equals(mot)) {
             if ("Schulbus".equals(trainName) && symbol != null)
-                return new Line(id, network, Product.BUS, symbol);
+                return newLine(id, operator, Product.BUS, symbol);
         } else if ("13".equals(mot)) {
             if (("SEV".equals(trainName) || "Ersatzverkehr".equals(trainName)) && trainType == null)
-                return new Line(id, network, Product.BUS, "SEV");
+                return newLine(id, operator, Product.BUS, "SEV");
             if (trainNum != null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, Objects.toString(trainType, "") + trainNumStr);
-            return new Line(id, network, Product.REGIONAL_TRAIN, name);
+                return newLine(id, operator, Product.REGIONAL_TRAIN, Objects.toString(trainType, "") + trainNumStr);
+            return newLine(id, operator, Product.REGIONAL_TRAIN, name);
         } else if ("14".equals(mot) || "15".equals(mot) || "16".equals(mot)) {
             if (trainType != null || trainNum != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, Objects.toString(trainType, "") + trainNumStr);
-            return new Line(id, network, Product.HIGH_SPEED_TRAIN, name);
+                return newLine(id, operator, Product.HIGH_SPEED_TRAIN, Objects.toString(trainType, "") + trainNumStr);
+            return newLine(id, operator, Product.HIGH_SPEED_TRAIN, name);
         } else if ("17".equals(mot)) { // Schienenersatzverkehr
             if (trainNum == null && trainName != null && trainName.startsWith("Schienenersatz"))
-                return new Line(id, network, Product.BUS, "SEV");
-            return new Line(id, network, Product.BUS, name);
+                return newLine(id, operator, Product.BUS, "SEV");
+            return newLine(id, operator, Product.BUS, name);
         } else if ("18".equals(mot)) { // Zug-Shuttle
-            return new Line(id, network, Product.REGIONAL_TRAIN, name);
+            return newLine(id, operator, Product.REGIONAL_TRAIN, name);
         } else if ("19".equals(mot)) { // Bürgerbus
             if (("Bürgerbus".equals(trainName) || "BürgerBus".equals(trainName) || "Kleinbus".equals(trainName)) && symbol != null)
-                return new Line(id, network, Product.BUS, symbol);
-            return new Line(id, network, Product.BUS, name);
+                return newLine(id, operator, Product.BUS, symbol);
+            return newLine(id, operator, Product.BUS, name);
         }
 
-        throw new IllegalStateException(
+        throw new InvalidDataException(
                 "cannot normalize mot='" + mot + "' symbol='" + symbol + "' name='" + name + "' long='" + longName
                         + "' trainType='" + trainType + "' trainNum='" + trainNum + "' trainName='" + trainName + "'");
     }
 
+    protected Line newLine(final String id, final String operator, final Product product, final String name) {
+        return new Line(network, id, operator, product, name, null, null, null, null);
+    }
+
+    protected Line newLine(final String id, final String operator, final Product product, final String name, final Style style) {
+        return new Line(network, id, operator, product, name, null, style, null, null);
+    }
+
+    protected Line newLine(final String id, final String operator, final Product product, final String label, final Style style, final String message) {
+        return new Line(network, id, operator, product, label, null, style, null, message);
+    }
+
     @Override
     public QueryDeparturesResult queryStationBoard(
-            final String stationId,
+            final Location station,
             final @Nullable Date time,
             final boolean arrivals,
             final int maxEvents,
             final EquivalentStationsMode equivsMode,
-            final Set<Product> products) throws IOException {
+            final Set<Product> products,
+            final boolean includeLinesAtStation) throws IOException {
         assertStationBoardMode(arrivals);
-        requireNonNull(stationId);
+        requireNonNull(station.id);
 
-        return xsltDepartureMonitorRequest(stationId, time, maxEvents, equivsMode != EquivalentStationsMode.KEEP_DISTINCT);
+        return xsltDepartureMonitorRequest(station.id, time, maxEvents, equivsMode != EquivalentStationsMode.KEEP_DISTINCT, products);
     }
 
-    protected void appendDepartureMonitorRequestParameters(final HttpUrl.Builder url, final String stationId,
-            final @Nullable Date time, final int maxDepartures, final boolean equivs) {
-        appendCommonRequestParams(url, "XML");
+    protected QueryDeparturesResult queryStationBoardMobile(
+            final Location station,
+            final @Nullable Date time,
+            final boolean arrivals,
+            final int maxEvents,
+            final EquivalentStationsMode equivsMode,
+            final Set<Product> products,
+            final boolean includeLinesAtStation) throws IOException {
+        assertStationBoardMode(arrivals);
+        requireNonNull(station.id);
+
+        return queryDeparturesMobile(station.id, time, maxEvents, equivsMode, products);
+    }
+
+    protected void appendDepartureMonitorRequestParameters(
+            final HttpUrl.Builder url, final String stationId,
+            final @Nullable Date time, final int maxDepartures,
+            final boolean equivs, final Set<Product> products) {
+        appendCommonRequestParams(url, "XML", true);
         url.addEncodedQueryParameter("type_dm", "stop");
         url.addEncodedQueryParameter("name_dm",
                 ParserUtils.urlEncode(normalizeStationId(stationId), requestUrlEncoding));
@@ -1547,6 +1729,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         url.addEncodedQueryParameter("mergeDep", "1"); // merge departures
         if (maxDepartures > 0)
             url.addEncodedQueryParameter("limit", Integer.toString(maxDepartures));
+        appendProductParameters(url, products);
     }
 
     private void appendItdDateTimeParameters(final HttpUrl.Builder url, final Date time) {
@@ -1567,10 +1750,12 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         url.addEncodedQueryParameter(timeParamName, String.format(Locale.ENGLISH, "%02d%02d", hour, minute));
     }
 
-    private QueryDeparturesResult xsltDepartureMonitorRequest(final String stationId, final @Nullable Date time,
-            final int maxDepartures, final boolean equivs) throws IOException {
+    private QueryDeparturesResult xsltDepartureMonitorRequest(
+            final String stationId, final @Nullable Date time,
+            final int maxDepartures, final boolean equivs,
+            final Set<Product> products) throws IOException {
         final HttpUrl.Builder url = departureMonitorEndpoint.newBuilder();
-        appendDepartureMonitorRequestParameters(url, stationId, time, maxDepartures, equivs);
+        appendDepartureMonitorRequestParameters(url, stationId, time, maxDepartures, equivs, products);
         final AtomicReference<QueryDeparturesResult> result = new AtomicReference<>();
 
         final HttpClient.Callback callback = (bodyPeek, body) -> {
@@ -1585,8 +1770,9 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                 final XmlPullParser pp = parserFactory.newPullParser();
 // pp.setInput(bufferedReader);
                 pp.setInput(body.charStream());
-                final ResultHeader header = enterItdRequest(pp);
+                final ResultHeader header = enterItdRequest(pp, null);
 
+                final Date now = new Date();
                 final QueryDeparturesResult r = new QueryDeparturesResult(header);
 
                 XmlPullUtil.enter(pp, "itdDepartureMonitorRequest");
@@ -1695,13 +1881,14 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                         XmlPullUtil.skipExit(pp, "itdDeparture");
 
 //                        if (!lineDestinationAndCancelled.cancelled) {
-                            final Departure departure = new Departure(
+                            final Departure departure = createDeparture(
+                                    now,
                                     false,
                                     PTDate.fromCalendar(plannedDepartureTime),
                                     predictedDepartureTime.isSet(Calendar.HOUR_OF_DAY)
                                             ? PTDate.fromCalendar(predictedDepartureTime) : null,
-                                    lineDestinationAndCancelled.line,
                                     position, null,
+                                    lineDestinationAndCancelled.line,
                                     lineDestinationAndCancelled.destination,
                                     lineDestinationAndCancelled.cancelled,
                                     null,
@@ -1727,17 +1914,22 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         return result.get();
     }
 
-    protected QueryDeparturesResult queryDeparturesMobile(final String stationId, final @Nullable Date time,
-            final int maxDepartures, final EquivalentStationsMode equivsMode) throws IOException {
+    protected QueryDeparturesResult queryDeparturesMobile(
+            final String stationId, final @Nullable Date time,
+            final int maxDepartures, final EquivalentStationsMode equivsMode,
+            final Set<Product> products) throws IOException {
         final HttpUrl.Builder url = departureMonitorEndpoint.newBuilder();
-        appendDepartureMonitorRequestParameters(url, stationId, time, maxDepartures, equivsMode == EquivalentStationsMode.KEEP_DISTINCT);
+        appendDepartureMonitorRequestParameters(url, stationId, time, maxDepartures,
+                equivsMode == EquivalentStationsMode.KEEP_DISTINCT, products);
         final AtomicReference<QueryDeparturesResult> result = new AtomicReference<>();
 
         final HttpClient.Callback callback = (bodyPeek, body) -> {
             try {
                 final XmlPullParser pp = parserFactory.newPullParser();
                 pp.setInput(body.charStream());
-                final ResultHeader header = enterEfa(pp);
+
+                final Date now = new Date();
+                final ResultHeader header = enterEfa(pp, null);
                 final QueryDeparturesResult r = new QueryDeparturesResult(header);
 
                 if (XmlPullUtil.optEnter(pp, "ers")) {
@@ -1794,13 +1986,14 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                             r.stationDepartures.add(stationDepartures);
                         }
 
-                        stationDepartures.departures.add(new Departure(
+                        stationDepartures.departures.add(createDeparture(
+                                now,
                                 false,
                                 PTDate.fromCalendar(plannedDepartureTime),
                                 predictedDepartureTime.isSet(Calendar.HOUR_OF_DAY)
                                         ? PTDate.fromCalendar(predictedDepartureTime) : null,
-                                parseMobileMResult.line,
                                 position, null,
+                                parseMobileMResult.line,
                                 parseMobileMResult.destination,
                                 false,
                                 null,
@@ -1905,8 +2098,8 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
             final String network = lineIdNe; // lineId.substring(0, lineId.indexOf(':'));
             final Line parsedLine = parseLine(lineId, network, productType, symbol, symbol, null, trainType, trainNum,
                     productName);
-            line = new Line(parsedLine.id, parsedLine.network, parsedLine.product, parsedLine.label,
-                    lineStyle(parsedLine.network, parsedLine.product, parsedLine.label));
+            line = newLine(parsedLine.id, parsedLine.operator, parsedLine.product, parsedLine.label,
+                    lineStyle(parsedLine.operator, parsedLine.product, parsedLine.label, null));
         }
 
         XmlPullUtil.skipExit(pp, "m");
@@ -1952,7 +2145,10 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
         final Point coord = processCoordAttr(pp);
 
-        return new Location(LocationType.STATION, id, coord, place, name);
+        final String mode = XmlPullUtil.optAttr(pp, "mode", null);
+        final Set<Product> products = parseProductList(mode);
+
+        return new Location(LocationType.STATION, id, coord, place, name, products);
     }
 
     private boolean processItdDateTime(final XmlPullParser pp, final Calendar calendar)
@@ -2086,8 +2282,8 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         final Line slLine = parseLine(slStateless, divaNetwork, slMotType, slSymbol, slNumber, slNumber, trainType,
                 slTrainNum, trainName);
 
-        final Line line = new Line(slLine.id, slLine.network, slLine.product, slLine.label,
-                lineStyle(slLine.network, slLine.product, slLine.label), itdMessage);
+        final Line line = newLine(slLine.id, slLine.operator, slLine.product, slLine.label,
+                lineStyle(slLine.operator, slLine.product, slLine.label, null), itdMessage);
         final boolean cancelled = "-9999".equals(itdDelay);
         return new LineDestinationAndCancelled(line, destination, cancelled, slStateless, slKey);
     }
@@ -2101,14 +2297,128 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         return P_STATION_NAME_WHITESPACE.matcher(name).replaceAll(" ");
     }
 
-    protected void appendTripRequestParameters(
-            final HttpUrl.Builder url, final Location from,
-            final @Nullable Location via, final Location to, final Date time, final boolean dep,
-            @Nullable TripOptions options, final boolean loadPath) {
-        appendCommonRequestParams(url, "XML");
+    // 0 train
+    // 1 commuter railway
+    // 2 underground train
+    // 3 city rail
+    // 4 tram
+    // 5 city bus
+    // 6 regional bus
+    // 7 coach
+    // 8 cable car
+    // 9 Boat
+    // 10 transit on demand
+    // 11 other
+    // 12 airplane
+    // 13 regional train
+    // 14 national train
+    // 15 international train
+    // 16 high-speed train
+    // 17 rail replacement
+    // 18 shuttle train
+    // 19 Bürgerbus
 
-        url.addEncodedQueryParameter("sessionID", "0");
-        url.addEncodedQueryParameter("requestID", "0");
+    private static final Map<Product, List<Integer>> MAP_PRODUCT_TO_INTS = new HashMap<>();
+    private static final Map<Integer, List<Product>> MAP_INT_TO_PRODUCTS = new HashMap<>();
+
+    static {
+        MAP_PRODUCT_TO_INTS.put(Product.HIGH_SPEED_TRAIN, List.of(0, 14, 15, 16));
+        MAP_PRODUCT_TO_INTS.put(Product.REGIONAL_TRAIN, List.of(0, 13, 18));
+        MAP_PRODUCT_TO_INTS.put(Product.SUBURBAN_TRAIN, List.of(1));
+        MAP_PRODUCT_TO_INTS.put(Product.SUBWAY, List.of(2));
+        MAP_PRODUCT_TO_INTS.put(Product.TRAM, List.of(3, 4));
+        MAP_PRODUCT_TO_INTS.put(Product.BUS, List.of(5, 6, 17, 19));
+        MAP_PRODUCT_TO_INTS.put(Product.REPLACEMENT_SERVICE, List.of(17));
+        MAP_PRODUCT_TO_INTS.put(Product.ON_DEMAND, List.of(10));
+        MAP_PRODUCT_TO_INTS.put(Product.COACH, List.of(7));
+        MAP_PRODUCT_TO_INTS.put(Product.FERRY, List.of(9));
+        MAP_PRODUCT_TO_INTS.put(Product.CABLECAR, List.of(8));
+
+        MAP_INT_TO_PRODUCTS.put(0, List.of(Product.HIGH_SPEED_TRAIN, Product.REGIONAL_TRAIN));
+        MAP_INT_TO_PRODUCTS.put(1, List.of(Product.SUBURBAN_TRAIN));
+        MAP_INT_TO_PRODUCTS.put(2, List.of(Product.SUBWAY));
+        MAP_INT_TO_PRODUCTS.put(3, List.of(Product.TRAM));
+        MAP_INT_TO_PRODUCTS.put(4, List.of(Product.TRAM));
+        MAP_INT_TO_PRODUCTS.put(5, List.of(Product.BUS));
+        MAP_INT_TO_PRODUCTS.put(6, List.of(Product.BUS));
+        MAP_INT_TO_PRODUCTS.put(7, List.of(Product.COACH));
+        MAP_INT_TO_PRODUCTS.put(8, List.of(Product.CABLECAR));
+        MAP_INT_TO_PRODUCTS.put(9, List.of(Product.FERRY));
+        MAP_INT_TO_PRODUCTS.put(10, List.of(Product.ON_DEMAND));
+        MAP_INT_TO_PRODUCTS.put(13, List.of(Product.REGIONAL_TRAIN));
+        MAP_INT_TO_PRODUCTS.put(14, List.of(Product.HIGH_SPEED_TRAIN));
+        MAP_INT_TO_PRODUCTS.put(15, List.of(Product.HIGH_SPEED_TRAIN));
+        MAP_INT_TO_PRODUCTS.put(16, List.of(Product.HIGH_SPEED_TRAIN));
+        MAP_INT_TO_PRODUCTS.put(17, List.of(Product.BUS, Product.REPLACEMENT_SERVICE));
+        MAP_INT_TO_PRODUCTS.put(18, List.of(Product.REGIONAL_TRAIN));
+        MAP_INT_TO_PRODUCTS.put(19, List.of(Product.BUS));
+    }
+
+    private Set<Product> parseProductList(final String sMode) {
+        if (sMode == null)
+            return null;
+        final Set<Product> products = new HashSet<>();
+        final String[] modes = sMode.split("[, ]+");
+        for (final String mode : modes) {
+            try {
+                final int prodInt = Integer.parseInt(mode);
+                final List<Product> intProds = MAP_INT_TO_PRODUCTS.get(prodInt);
+                if (intProds != null)
+                    products.addAll(intProds);
+            } catch (final NumberFormatException nfe) {
+                // ignore
+            }
+        }
+        if (products.isEmpty())
+            return null;
+        return products;
+    }
+
+    @SuppressLint("DefaultLocale")
+    protected void appendProductParameters(final HttpUrl.Builder url, final Set<Product> products) {
+        if (products == null)
+            return;
+
+        url.addEncodedQueryParameter("includedMeans", "checkbox");
+
+        final Set<Integer> integers = new HashSet<>();
+        for (final Product p : products) {
+            final List<Integer> ints = MAP_PRODUCT_TO_INTS.get(p);
+            if (ints != null)
+                integers.addAll(ints);
+        }
+        for (final Integer integer : integers)
+            url.addEncodedQueryParameter(String.format("inclMOT_%d", integer), "on");
+
+        // workaround for highspeed trains: fails when you want highspeed, but not regional
+        if (useLineRestriction && !products.contains(Product.HIGH_SPEED_TRAIN))
+            url.addEncodedQueryParameter("lineRestriction", "403"); // means: all but ice
+    }
+
+    protected void appendTripOptionsRequestParameters(
+            final HttpUrl.Builder url, @Nullable TripOptions options
+    ) throws ParserException {
+        // to be overloaded in subclasses
+    }
+
+    protected void appendTripRequestParameters(
+            final HttpUrl.Builder url,
+            final Location from, final @Nullable Location via, final Location to,
+            final Date time, final boolean dep,
+            @Nullable TripOptions options, final boolean loadPath,
+            final boolean later
+    ) throws ParserException {
+        appendCommonRequestParams(url, "XML", !statefulTripContextSupported);
+
+        if (statefulTripContextSupported) {
+            url.addEncodedQueryParameter("sessionID", "0");
+            url.addEncodedQueryParameter("requestID", "0");
+//        } else {
+//            url.addEncodedQueryParameter("calcOneDirection", "0"); // 0=enable one trip extra in opposite time-direction
+//            url.addEncodedQueryParameter("command", later ? "tripNext" : "tripPrev");
+        }
+
+        url.addEncodedQueryParameter("calcNumberOfTrips", Integer.toString(numTripsRequested));
 
         appendCommonTripRequestParams(url, loadPath);
 
@@ -2121,10 +2431,9 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
         url.addEncodedQueryParameter("itdTripDateTimeDepArr", dep ? "dep" : "arr");
 
-        url.addEncodedQueryParameter("calcNumberOfTrips", Integer.toString(numTripsRequested));
-
         url.addEncodedQueryParameter("ptOptionsActive", "1"); // enable public transport options
         url.addEncodedQueryParameter("itOptionsActive", "1"); // enable individual transport options
+        url.addEncodedQueryParameter("calcMonoTrip", "0"); // disable walk-only
 
         if (options == null)
             options = new TripOptions();
@@ -2147,52 +2456,8 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
             url.addEncodedQueryParameter("imparedOptionsActive", "1").addEncodedQueryParameter("wheelchair", "on")
                     .addEncodedQueryParameter("lowPlatformVhcl", "on").addEncodedQueryParameter("noSolidStairs", "on");
 
-        if (options.products != null) {
-            url.addEncodedQueryParameter("includedMeans", "checkbox");
-
-            boolean hasI = false;
-            for (final Product p : options.products) {
-                if (p == Product.HIGH_SPEED_TRAIN || p == Product.REGIONAL_TRAIN) {
-                    url.addEncodedQueryParameter("inclMOT_0", "on");
-                    if (p == Product.HIGH_SPEED_TRAIN)
-                        hasI = true;
-                }
-
-                if (p == Product.HIGH_SPEED_TRAIN)
-                    url.addEncodedQueryParameter("inclMOT_14", "on").addEncodedQueryParameter("inclMOT_15", "on")
-                            .addEncodedQueryParameter("inclMOT_16", "on");
-
-                if (p == Product.REGIONAL_TRAIN)
-                    url.addEncodedQueryParameter("inclMOT_13", "on").addEncodedQueryParameter("inclMOT_18", "on");
-
-                if (p == Product.SUBURBAN_TRAIN)
-                    url.addEncodedQueryParameter("inclMOT_1", "on");
-
-                if (p == Product.SUBWAY)
-                    url.addEncodedQueryParameter("inclMOT_2", "on");
-
-                if (p == Product.TRAM)
-                    url.addEncodedQueryParameter("inclMOT_3", "on").addEncodedQueryParameter("inclMOT_4", "on");
-
-                if (p == Product.BUS)
-                    url.addEncodedQueryParameter("inclMOT_5", "on").addEncodedQueryParameter("inclMOT_6", "on")
-                            .addEncodedQueryParameter("inclMOT_7", "on").addEncodedQueryParameter("inclMOT_17", "on")
-                            .addEncodedQueryParameter("inclMOT_19", "on");
-
-                if (p == Product.ON_DEMAND)
-                    url.addEncodedQueryParameter("inclMOT_10", "on");
-
-                if (p == Product.FERRY)
-                    url.addEncodedQueryParameter("inclMOT_9", "on");
-
-                if (p == Product.CABLECAR)
-                    url.addEncodedQueryParameter("inclMOT_8", "on");
-            }
-
-            // workaround for highspeed trains: fails when you want highspeed, but not regional
-            if (useLineRestriction && !hasI)
-                url.addEncodedQueryParameter("lineRestriction", "403"); // means: all but ice
-        }
+        appendProductParameters(url, options.products);
+        appendTripOptionsRequestParameters(url, options);
 
         if (useProxFootSearch) { // walk if it makes journeys quicker
             url.addEncodedQueryParameter("useProxFootSearch", "1");
@@ -2214,15 +2479,6 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         url.addEncodedQueryParameter("locationServerActive", "1");
         url.addEncodedQueryParameter("useRealtime", "1");
         url.addEncodedQueryParameter("nextDepsPerLeg", "1"); // next departure in case previous was missed
-    }
-
-    private HttpUrl commandLink(final String sessionId, final String requestId, final boolean loadPath) {
-        final HttpUrl.Builder url = tripEndpoint.newBuilder();
-        url.addEncodedQueryParameter("sessionID", sessionId);
-        url.addEncodedQueryParameter("requestID", requestId);
-        url.addEncodedQueryParameter("calcNumberOfTrips", Integer.toString(numTripsRequested));
-        appendCommonTripRequestParams(url, loadPath);
-        return url.build();
     }
 
     public static class EfaJourneyRef extends JourneyRef {
@@ -2283,11 +2539,12 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
     private void appendTripStopTimesRequestParameters(
             final HttpUrl.Builder url, final EfaJourneyRef journeyRef) {
-        appendCommonRequestParams(url, "XML");
+        appendCommonRequestParams(url, "XML", true);
         url.addEncodedQueryParameter("line", journeyRef.transportationID);
         url.addEncodedQueryParameter("tripCode", journeyRef.tripCode);
         url.addEncodedQueryParameter("stopID", journeyRef.stopID);
         url.addEncodedQueryParameter("tStOTType", "ALL");
+        url.addEncodedQueryParameter("useRealtime", "1");
         appendDateTimeParameters(url, journeyRef.targetTime, "date", "time");
     }
 
@@ -2328,7 +2585,9 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         final XmlPullParser pp = parserFactory.newPullParser();
 // pp.setInput(bufferedReader);
         pp.setInput(reader);
-        final ResultHeader header = enterItdRequest(pp);
+
+        final Date now = new Date();
+        final ResultHeader header = enterItdRequest(pp, null);
 
         XmlPullUtil.require(pp, "itdTripStopTimesRequest");
         final String requestId = XmlPullUtil.attr(pp, "requestID");
@@ -2345,9 +2604,9 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         final String destinationId = XmlPullUtil.optAttr(pp, "destID", null);
         final Location destination;
         if (destinationId != null)
-            destination = new Location(LocationType.STATION, destinationId, null, destinationName);
+            destination = new Location(LocationType.DIRECTION, destinationId, null, destinationName);
         else if (destinationId == null && destinationName != null)
-            destination = new Location(LocationType.ANY, null, null, destinationName);
+            destination = new Location(LocationType.DIRECTION, null, null, destinationName);
         else
             destination = null;
 
@@ -2372,15 +2631,16 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
         final Line line;
         if ("AST".equals(motSymbol))
-            line = new Line(null, divaNetwork, Product.BUS, "AST");
+            line = newLine(null, divaNetwork, Product.BUS, "AST");
         else
             line = parseLine(lineId, divaNetwork, motType, motSymbol, motShortName, motName, motTrainType, motShortName,
                     motTrainName);
         final Set<Line.Attr> lineAttrs = new HashSet<>();
-        final Line styledLine = new Line(line.id, line.network, line.product, line.label,
-                lineStyle(line.network, line.product, line.label), lineAttrs);
+        final Line styledLine = new Line(
+                network, line.id, line.operator, line.product, line.label, null,
+                lineStyle(line.operator, line.product, line.label, null), lineAttrs, null);
 
-        final List<Stop> intermediateStops = processItdPoints(pp, calendar, null, null);
+        final List<Stop> intermediateStops = processItdPoints(now, pp, calendar, null, null);
 
         final int size = intermediateStops.size();
         if (size == 0) {
@@ -2395,7 +2655,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
         final String message = null;
         final Trip.Public journeyLeg = new Trip.Public(styledLine,
-                new Destination(null, arrivalStop.location),
+                new Destination(destinationName, destination != null ? destination : arrivalStop.location),
                 departureStop, arrivalStop, intermediateStops, message, journeyRef);
         return new QueryJourneyResult(header, url.toString(), journeyRef, journeyLeg);
     }
@@ -2431,7 +2691,10 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
     private static final Pattern P_STOPSEQ_DATETIME = Pattern.compile("(\\d{4})(\\d{2})(\\d{2}) (\\d{2}):(\\d{2})");
 
-    public static PTDate parseStopSeqDateTime(final CharSequence str, final Calendar calendar) {
+    public static PTDate parseStopSeqDateTime(
+            final CharSequence str,
+            final Calendar calendar
+    ) throws ParserException {
         if (str == null || str.equals("000-01 00:00")) return null;
         final Matcher mIso = P_STOPSEQ_DATETIME.matcher(str);
         if (mIso.matches()) {
@@ -2445,7 +2708,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
             return PTDate.fromCalendar(calendar);
         }
 
-        throw new RuntimeException("cannot parse: '" + str + "'");
+        throw new ParserException("cannot parse: '" + str + "'");
     }
 
     private QueryJourneyResult queryJourneyMobileUsingStopSeqCoord(
@@ -2461,7 +2724,9 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         final XmlPullParser pp = parserFactory.newPullParser();
 // pp.setInput(bufferedReader);
         pp.setInput(reader);
-        final ResultHeader header = enterEfa(pp);
+
+        final Date now = new Date();
+        final ResultHeader header = enterEfa(pp, null);
         XmlPullUtil.optSkip(pp, "msgs");
 
         final Calendar calendar = new GregorianCalendar(timeZone);
@@ -2519,7 +2784,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
             if (plannedArrival != null || plannedDeparture != null) {
                 // only add if there is at least one time, else skip passing station
-                final Stop stop = new Stop(location,
+                final Stop stop = createStop(now, location,
                         plannedArrival, predictedArrival, position, null, arrivalCancelled,
                         plannedDeparture, predictedDeparture, position, null, departureCancelled);
                 intermediateStops.add(stop);
@@ -2558,119 +2823,151 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
             final Location from, final @Nullable Location via, final Location to,
             final Date date, final boolean dep, final @Nullable TripOptions options,
             final boolean loadPath) throws IOException {
-        final HttpUrl.Builder url = tripEndpoint.newBuilder();
-        appendTripRequestParameters(url, from, via, to, date, dep, options, loadPath);
-        final AtomicReference<QueryTripsResult> result = new AtomicReference<>();
-
-        final HttpClient.Callback callback = (bodyPeek, body) -> {
-            try {
-                result.set(queryTrips(url.build(), body.charStream(), loadPath));
-            } catch (final XmlPullParserException | ParserException x) {
-                throw new ParserException("cannot parse xml: " + bodyPeek, x);
-            } catch (final RuntimeException x) {
-                throw new RuntimeException("uncategorized problem while processing " + url, x);
-            }
-        };
-
-        httpClient.getInputStream(callback, url.build(), httpRefererTrip, 30);
-
-        return result.get();
+        return doQueryTrips(false, from, via, to, date, dep, options, loadPath);
     }
 
     protected QueryTripsResult queryTripsMobile(
             final Location from, final @Nullable Location via, final Location to,
             final Date date, final boolean dep, final @Nullable TripOptions options,
             final boolean loadPath) throws IOException {
-        final HttpUrl.Builder url = tripEndpoint.newBuilder();
-        appendTripRequestParameters(url, from, via, to, date, dep, options, loadPath);
-        final AtomicReference<QueryTripsResult> result = new AtomicReference<>();
+        return doQueryTrips(true, from, via, to, date, dep, options, loadPath);
+    }
 
-        final HttpClient.Callback callback = (bodyPeek, body) -> {
+    private QueryTripsResult doQueryTrips(
+            final boolean modeMobile,
+            final Location from, final @Nullable Location via, final Location to,
+            final Date date, final boolean dep, final @Nullable TripOptions options,
+            final boolean loadPath) throws IOException {
+        final EfaQueryTripsContext queryTripsContext = buildQueryTripsContext(from, via, to, dep, options);
+        return doQueryTrips(modeMobile, from, via, to, date, dep, options, loadPath, dep, queryTripsContext);
+    }
+
+    private QueryTripsResult doQueryTrips(
+            final boolean modeMobile,
+            final Location from, final @Nullable Location via, final Location to,
+            final Date date, final boolean dep, final @Nullable TripOptions options,
+            final boolean loadPath,
+            final boolean later,
+            final EfaQueryTripsContext queryTripsContext) throws IOException {
+        final HttpUrl.Builder builder = tripEndpoint.newBuilder();
+        appendTripRequestParameters(builder, from, via, to, date, dep, options, loadPath, later);
+        final HttpUrl url = builder.build();
+
+        final AtomicReference<QueryTripsResult> result = new AtomicReference<>();
+        httpClient.getInputStream((bodyPeek, body) -> {
             try {
-                result.set(queryTripsMobile(url.build(), from, via, to, body.charStream(), loadPath));
+                result.set(modeMobile
+                        ? doQueryTripsMobile(url, from, via, to, body.charStream(), loadPath, later, queryTripsContext)
+                        : doQueryTrips(url, body.charStream(), loadPath, later, queryTripsContext));
             } catch (final XmlPullParserException | ParserException x) {
                 throw new ParserException("cannot parse xml: " + bodyPeek, x);
             } catch (final RuntimeException x) {
                 throw new RuntimeException("uncategorized problem while processing " + url, x);
             }
-        };
-
-        httpClient.getInputStream(callback, url.build(), httpRefererTrip, 30);
+        }, url, httpRefererTrip, 30);
 
         return result.get();
     }
 
     @Override
     public QueryTripsResult queryMoreTrips(
-            final QueryTripsContext contextObj, final boolean later,
+            final QueryTripsContext context, final boolean later,
             final boolean loadPath) throws IOException {
-        final Context context = (Context) contextObj;
-        final HttpUrl commandUrl = HttpUrl.parse(context.context);
-        final HttpUrl.Builder url = commandUrl.newBuilder();
-        appendCommonRequestParams(url, "XML");
-        appendCommonTripRequestParams(url, loadPath);
-        url.addEncodedQueryParameter("command", later ? "tripNext" : "tripPrev");
-        final AtomicReference<QueryTripsResult> result = new AtomicReference<>();
-
-        final HttpClient.Callback callback = (bodyPeek, body) -> {
-            try {
-                result.set(queryTrips(url.build(), body.charStream(), loadPath));
-            } catch (final XmlPullParserException | ParserException x) {
-                throw new ParserException("cannot parse xml: " + bodyPeek, x);
-            } catch (final RuntimeException x) {
-                throw new RuntimeException("uncategorized problem while processing " + url, x);
-            }
-        };
-
-        httpClient.getInputStream(callback, url.build(), httpRefererTrip, 30);
-
-        return result.get();
+        return doQueryMoreTrips(false, context, later, loadPath);
     }
 
     protected QueryTripsResult queryMoreTripsMobile(
-            final QueryTripsContext contextObj, final boolean later,
+            final QueryTripsContext context, final boolean later,
             final boolean loadPath) throws IOException {
-        final Context context = (Context) contextObj;
-        final HttpUrl commandUrl = HttpUrl.parse(context.context);
-        final HttpUrl.Builder url = commandUrl.newBuilder();
-        appendCommonRequestParams(url, "XML");
-        appendCommonTripRequestParams(url, loadPath);
-        url.addEncodedQueryParameter("command", later ? "tripNext" : "tripPrev");
-        final AtomicReference<QueryTripsResult> result = new AtomicReference<>();
+        return doQueryMoreTrips(true, context, later, loadPath);
+    }
 
-        final HttpClient.Callback callback = (bodyPeek, body) -> {
+    private QueryTripsResult doQueryMoreTrips(
+            final boolean modeMobile,
+            final QueryTripsContext context, final boolean later,
+            final boolean loadPath) throws IOException {
+        if (statefulTripContextSupported)
+            return statefulQueryMoreTrips(modeMobile, (StatefulQueryTripsContext) context, later, loadPath);
+
+        final StatelessQueryTripsContext ctx = (StatelessQueryTripsContext) context;
+        final Date date;
+        final boolean dep;
+        if (later) {
+            date = new Date(ctx.latestTime.getTime() + Constants.MINUTE_IN_MILLIS);
+            dep = true;
+        } else {
+            date = new Date(ctx.earliestTime.getTime() - Constants.MINUTE_IN_MILLIS);
+            dep = false;
+        }
+        return doQueryTrips(modeMobile,
+                ctx.from, ctx.via, ctx.to,
+                date,
+                dep,
+                ctx.options,
+                loadPath,
+                later,
+                new StatelessQueryTripsContext(ctx, dep));
+    }
+
+    private QueryTripsResult statefulQueryMoreTrips(
+            final boolean modeMobile,
+            final StatefulQueryTripsContext context, final boolean later,
+            final boolean loadPath) throws IOException {
+        final HttpUrl.Builder builder = tripEndpoint.newBuilder();
+        appendCommonRequestParams(builder, "XML", false);
+        final String sessionId = context.getSessionId();
+        final String requestId = context.getNextRequestId();
+        log.debug("requesting more trips for sessionId={} requestId={}", sessionId, requestId);
+        builder.addEncodedQueryParameter("sessionID", sessionId);
+        builder.addEncodedQueryParameter("requestID", requestId);
+        builder.addEncodedQueryParameter("command", later ? "tripNext" : "tripPrev");
+        builder.addEncodedQueryParameter("calcNumberOfTrips", Integer.toString(numTripsRequested));
+        appendCommonTripRequestParams(builder, loadPath);
+        final HttpUrl url = builder.build();
+
+        final EfaQueryTripsContext newContext = new StatefulQueryTripsContext();
+
+        final AtomicReference<QueryTripsResult> result = new AtomicReference<>();
+        httpClient.getInputStream((bodyPeek, body) -> {
             try {
-                result.set(queryTripsMobile(url.build(), null, null, null, body.charStream(), loadPath));
+                result.set(modeMobile
+                        ? doQueryTripsMobile(url, null, null, null, body.charStream(), loadPath, later, newContext)
+                        : doQueryTrips(url, body.charStream(), loadPath, later, newContext));
             } catch (final XmlPullParserException | ParserException x) {
                 throw new ParserException("cannot parse xml: " + bodyPeek, x);
             } catch (final RuntimeException x) {
                 throw new RuntimeException("uncategorized problem while processing " + url, x);
             }
-        };
-
-        httpClient.getInputStream(callback, url.build(), httpRefererTrip, 30);
+        }, url, httpRefererTrip, 30);
 
         return result.get();
     }
 
-    private QueryTripsResult queryTrips(
+    private QueryTripsResult doQueryTrips(
             final HttpUrl url, final Reader reader,
-            final boolean loadPath) throws XmlPullParserException, IOException {
-// java.io.BufferedReader bufferedReader = new java.io.BufferedReader(reader);
+            final boolean loadPath,
+            final boolean later,
+            EfaQueryTripsContext queryTripsContext
+    ) throws XmlPullParserException, IOException {
+// final java.io.BufferedReader bufferedReader = new java.io.BufferedReader(reader);
 // bufferedReader.mark(1000000);
 // String s;
-// StringBuilder b = new StringBuilder();
+// final StringBuilder b = new StringBuilder();
 // while ((s = bufferedReader.readLine()) != null) b.append(s);
 // s = b.toString();
 // bufferedReader.reset();
         final XmlPullParser pp = parserFactory.newPullParser();
 // pp.setInput(bufferedReader);
         pp.setInput(reader);
-        final ResultHeader header = enterItdRequest(pp);
-        final Object context = header.context;
+
+        final Date now = new Date();
+        final SessionContext sessionContext = new SessionContext();
+        final ResultHeader header = enterItdRequest(pp, sessionContext);
 
         XmlPullUtil.require(pp, "itdTripRequest");
-        final String requestId = XmlPullUtil.attr(pp, "requestID");
+        sessionContext.requestId = XmlPullUtil.attr(pp, "requestID");
+        log.debug("returns sessionId={} requestId={}", sessionContext.sessionId, sessionContext.requestId);
+        queryTripsContext.setSession(sessionContext);
         XmlPullUtil.enter(pp, "itdTripRequest");
 
         while (XmlPullUtil.test(pp, "itdMessage")) {
@@ -2699,7 +2996,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                 else if ("destination".equals(usage))
                     ambiguousTo = locations;
                 else
-                    throw new IllegalStateException("unknown usage: " + usage);
+                    throw new InvalidDataException("unknown usage: " + usage);
             } else if ("identified".equals(nameState)) {
                 if ("origin".equals(usage))
                     from = locations.get(0);
@@ -2708,7 +3005,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                 else if ("destination".equals(usage))
                     to = locations.get(0);
                 else
-                    throw new IllegalStateException("unknown usage: " + usage);
+                    throw new InvalidDataException("unknown usage: " + usage);
             } else if ("notidentified".equals(nameState)) {
                 if ("origin".equals(usage))
                     return new QueryTripsResult(header, QueryTripsResult.Status.UNKNOWN_FROM);
@@ -2717,7 +3014,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                 else if ("destination".equals(usage))
                     return new QueryTripsResult(header, QueryTripsResult.Status.UNKNOWN_TO);
                 else
-                    throw new IllegalStateException("unknown usage: " + usage);
+                    throw new InvalidDataException("unknown usage: " + usage);
             }
         }
 
@@ -2735,7 +3032,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                 if ("invalid date".equals(message))
                     return new QueryTripsResult(header, QueryTripsResult.Status.INVALID_DATE);
                 else
-                    throw new IllegalStateException("unknown message: " + message);
+                    throw new InvalidDataException("unknown message: " + message);
             }
             XmlPullUtil.skipExit(pp, "itdDate");
         }
@@ -2786,7 +3083,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
                         XmlPullUtil.test(pp, "itdPoint");
                         if (!"departure".equals(XmlPullUtil.attr(pp, "usage")))
-                            throw new IllegalStateException();
+                            throw new InvalidDataException();
                         final Location departureLocation = processItdPointAttributes(pp);
                         if (firstDepartureLocation == null)
                             firstDepartureLocation = departureLocation;
@@ -2807,7 +3104,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
                         XmlPullUtil.test(pp, "itdPoint");
                         if (!"arrival".equals(XmlPullUtil.attr(pp, "usage")))
-                            throw new IllegalStateException();
+                            throw new InvalidDataException();
                         final Location arrivalLocation = processItdPointAttributes(pp);
                         lastArrivalLocation = arrivalLocation;
                         final Position arrivalPosition = parsePosition(XmlPullUtil.optAttr(pp, "platformName", null));
@@ -2831,7 +3128,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                         final int itdMeansOfTransportType = XmlPullUtil.intAttr(pp, "type");
 
                         if (itdMeansOfTransportType <= 16) {
-                            cancelled |= processPublicLeg(pp, legs, calendar, departureTime, departureTargetTime,
+                            cancelled |= processPublicLeg(now, pp, legs, calendar, departureTime, departureTargetTime,
                                     departureLocation, departurePosition, arrivalTime, arrivalTargetTime,
                                     arrivalLocation, arrivalPosition);
                         } else if (itdMeansOfTransportType == 97
@@ -2855,7 +3152,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                             processIndividualLeg(pp, legs, Trip.Individual.Type.CAR, distance, departureTime,
                                     departureLocation, arrivalTime, arrivalLocation);
                         } else {
-                            throw new IllegalStateException("itdPartialRoute.type=" + itdPartialRouteType +
+                            throw new InvalidDataException("itdPartialRoute.type=" + itdPartialRouteType +
                                             ",itdMeansOfTransport.type=" + itdMeansOfTransportType +
                                             ",itdMeansOfTransport.productName" + itdMeansOfTransportProductName);
                         }
@@ -2912,7 +3209,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                     XmlPullUtil.skipExit(pp, "itdRoute");
 
                     final Trip trip = new Trip(
-                            new Date(),
+                            now,
                             tripId, null, firstDepartureLocation, lastArrivalLocation, legs,
                             fares.isEmpty() ? null : fares, null, numChanges);
 
@@ -2925,10 +3222,64 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
             XmlPullUtil.skipExit(pp, "itdItinerary");
         }
 
-        return new QueryTripsResult(
-                header, url.toString(), from, via, to,
-                new Context(commandLink((String) context, requestId, loadPath).toString()),
-                trips);
+        setContextTimes(queryTripsContext, later, trips);
+        return new QueryTripsResult(header, url.toString(), from, via, to, queryTripsContext, trips);
+    }
+
+    private EfaQueryTripsContext buildQueryTripsContext(
+            final Location from, final @Nullable Location via, final Location to,
+            final boolean dep,
+            final TripOptions options) {
+        if (statefulTripContextSupported)
+            return new StatefulQueryTripsContext();
+
+        return new StatelessQueryTripsContext(from, via, to, dep, options);
+    }
+
+    private void setContextTimes(final EfaQueryTripsContext queryTripsContext, final boolean later, final List<Trip> trips) {
+        if (statefulTripContextSupported)
+            return;
+
+        if (trips == null || trips.isEmpty())
+            return;
+
+        final StatelessQueryTripsContext ctx = (StatelessQueryTripsContext) queryTripsContext;
+        final Trip firstTrip = trips.get(0);
+        final Trip lastTrip = trips.get(trips.size() - 1);
+        final Date firstTime = getLastScheduledArrivalTime(firstTrip);
+        final Date lastTime = getFirstScheduledDepartureTime(lastTrip);
+        Date earliestTime = ctx.earliestTime;
+        Date latestTime = ctx.latestTime;
+        if (later) {
+            if (earliestTime == null)
+                earliestTime = firstTime;
+            latestTime = lastTime;
+        } else {
+            earliestTime = firstTime;
+            if (latestTime == null)
+                latestTime = lastTime;
+        }
+        ctx.setTimes(earliestTime, latestTime);
+    }
+
+    private static boolean PAGING_REF_USE_SCHEDULED = false; // true does not work well
+
+    private static Date getFirstScheduledDepartureTime(final Trip trip) {
+        final Leg firstLeg = trip.legs.get(0);
+        if (firstLeg instanceof Trip.Public)
+            return ((Trip.Public) firstLeg).getDepartureTime(PAGING_REF_USE_SCHEDULED);
+        final Trip.Public publicLeg = trip.getFirstPublicLeg();
+        final long walkTime = publicLeg.getDepartureTime(false).getTime() - firstLeg.getDepartureTime().getTime();
+        return new Date(publicLeg.getDepartureTime(PAGING_REF_USE_SCHEDULED).getTime() - walkTime);
+    }
+
+    private static Date getLastScheduledArrivalTime(final Trip trip) {
+        final Leg lastLeg = trip.legs.get(trip.legs.size() - 1);
+        if (lastLeg instanceof Trip.Public)
+            return ((Trip.Public) lastLeg).getArrivalTime(PAGING_REF_USE_SCHEDULED);
+        final Trip.Public publicLeg = trip.getLastPublicLeg();
+        final long walkTime = lastLeg.getArrivalTime().getTime() - publicLeg.getArrivalTime(false).getTime();
+        return new Date(publicLeg.getArrivalTime(PAGING_REF_USE_SCHEDULED).getTime() + walkTime);
     }
 
     private void processIndividualLeg(
@@ -2970,6 +3321,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
     }
 
     private List<Stop> processItdPoints(
+            final Date now,
             final XmlPullParser pp, final Calendar calendar,
             final Integer defDepartureDelay, final Integer defArrivalDelay
     ) throws XmlPullParserException, IOException {
@@ -3030,7 +3382,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
             if (plannedStopArrivalTime != null || plannedStopDepartureTime != null) {
                 // only add if there is at least one time, else skip passing station
-                final Stop stop = new Stop(stopLocation,
+                final Stop stop = createStop(now, stopLocation,
                         plannedStopArrivalTime, predictedStopArrivalTime, stopPosition, null, arrivalDelay == -9999,
                         plannedStopDepartureTime, predictedStopDepartureTime, stopPosition, null, departureDelay == -9999);
                 intermediateStops.add(stop);
@@ -3043,6 +3395,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
     }
 
     private boolean processPublicLeg(
+            final Date now,
             final XmlPullParser pp, final List<Leg> legs, final Calendar calendar,
             final PTDate departureTime, final PTDate departureTargetTime, final Location departureLocation,
             final Position departurePosition, final PTDate arrivalTime, final PTDate arrivalTargetTime,
@@ -3091,7 +3444,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
         final Line line;
         if ("AST".equals(motSymbol))
-            line = new Line(null, divaNetwork, Product.BUS, "AST");
+            line = newLine(null, divaNetwork, Product.BUS, "AST");
         else
             line = parseLine(lineId, divaNetwork, motType, motSymbol, motShortName, motName, motTrainType, motShortName,
                     motTrainName);
@@ -3141,7 +3494,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
         List<Stop> intermediateStops = null;
         if (XmlPullUtil.optEnter(pp, "itdStopSeq")) {
-            intermediateStops = processItdPoints(pp, calendar, departureDelay, arrivalDelay);
+            intermediateStops = processItdPoints(now, pp, calendar, departureDelay, arrivalDelay);
             XmlPullUtil.skipExit(pp, "itdStopSeq");
 
             // remove first and last, because they are not intermediate
@@ -3149,12 +3502,12 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
             if (size >= 2) {
                 final Location lastLocation = intermediateStops.get(size - 1).location;
                 if (!lastLocation.equals(arrivalLocation))
-                    throw new IllegalStateException(lastLocation + " vs " + arrivalLocation);
+                    throw new InvalidDataException(lastLocation + " vs " + arrivalLocation);
                 intermediateStops.remove(size - 1);
 
                 final Location firstLocation = intermediateStops.get(0).location;
                 if (!firstLocation.equals(departureLocation))
-                    throw new IllegalStateException(firstLocation + " vs " + departureLocation);
+                    throw new InvalidDataException(firstLocation + " vs " + departureLocation);
                 intermediateStops.remove(0);
             }
         } else {
@@ -3194,15 +3547,16 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         final Set<Line.Attr> lineAttrs = new HashSet<>();
         if (wheelChairAccess || lowFloorVehicle)
             lineAttrs.add(Line.Attr.WHEEL_CHAIR_ACCESS);
-        final Line styledLine = new Line(line.id, line.network, line.product, line.label,
-                lineStyle(line.network, line.product, line.label), lineAttrs);
+        final Line styledLine = new Line(
+                network, line.id, line.operator, line.product, line.label, null,
+                lineStyle(line.operator, line.product, line.label, null), lineAttrs, null);
 
-        final Stop departure = new Stop(departureLocation, true,
+        final Stop departure = createStop(now, departureLocation, true,
                 departureTargetTime != null ? departureTargetTime : departureTime,
-                departureTime, departurePosition, null);
-        final Stop arrival = new Stop(arrivalLocation, false,
+                departureTime, departurePosition, null, false);
+        final Stop arrival = createStop(now, arrivalLocation, false,
                 arrivalTargetTime != null ? arrivalTargetTime : arrivalTime, arrivalTime,
-                arrivalPosition, null);
+                arrivalPosition, null, false);
 
         final Trip.Public leg = new Trip.Public(styledLine, destination, departure, arrival, intermediateStops, message, journeyRef);
         if (path != null && path.size() > (intermediateStops == null ? 0 : intermediateStops.size()) + 2)
@@ -3212,10 +3566,13 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         return cancelled;
     }
 
-    private QueryTripsResult queryTripsMobile(
+    private QueryTripsResult doQueryTripsMobile(
             final HttpUrl url, final Location from, final @Nullable Location via,
             final Location to, final Reader reader,
-            final boolean loadPath) throws XmlPullParserException, IOException {
+            final boolean loadPath,
+            final boolean later,
+            final EfaQueryTripsContext queryTripsContext
+    ) throws XmlPullParserException, IOException {
 // final java.io.BufferedReader bufferedReader = new java.io.BufferedReader(reader);
 // bufferedReader.mark(10000000);
 // String sx;
@@ -3226,7 +3583,10 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         final XmlPullParser pp = parserFactory.newPullParser();
 // pp.setInput(bufferedReader);
         pp.setInput(reader);
-        final ResultHeader header = enterEfa(pp);
+
+        final Date now = new Date();
+        final SessionContext sessionContext = new SessionContext();
+        final ResultHeader header = enterEfa(pp, sessionContext);
         XmlPullUtil.optSkip(pp, "msgs");
 
         final Calendar plannedTimeCal = new GregorianCalendar(timeZone);
@@ -3295,14 +3655,14 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                                 ? PTDate.fromCalendar(predictedTimeCal) : null;
 
                         if ("departure".equals(usage)) {
-                            departure = new Stop(location, true, plannedTime, predictedTime, position, null);
+                            departure = createStop(now, location, true, plannedTime, predictedTime, position, null, false);
                             if (firstDepartureLocation == null)
                                 firstDepartureLocation = location;
                         } else if ("arrival".equals(usage)) {
-                            arrival = new Stop(location, false, plannedTime, predictedTime, position, null);
+                            arrival = createStop(now, location, false, plannedTime, predictedTime, position, null, false);
                             lastArrivalLocation = location;
                         } else {
-                            throw new IllegalStateException("unknown usage: " + usage);
+                            throw new InvalidDataException("unknown usage: " + usage);
                         }
                     }
 
@@ -3358,7 +3718,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                                     final String mapName = coordParts[2];
                                     if (COORD_FORMAT.equals(mapName)) {
                                         if (coordParts.length < 2)
-                                            throw new RuntimeException("cannot parse coordinate: " + coordPart);
+                                            throw new ParserException("cannot parse coordinate: " + coordPart);
                                         final double lat = Double.parseDouble(coordParts[1]);
                                         final double lon = Double.parseDouble(coordParts[0]);
                                         coords = Point.fromDouble(lat, lon);
@@ -3376,7 +3736,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                                         ? PTDate.fromCalendar(predictedTimeCal) : null;
                                 if (plannedTime != null || predictedTime != null) {
                                     // only add if there is at least one time, else skip passing station
-                                    final Stop stop = new Stop(location, false, plannedTime, predictedTime, null, null);
+                                    final Stop stop = createStop(now, location, false, plannedTime, predictedTime, null, null, false);
                                     intermediateStops.add(stop);
                                 }
                             }
@@ -3447,7 +3807,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
                 }
 
                 final Trip trip = new Trip(
-                        new Date(),
+                        now,
                         tripId, null, firstDepartureLocation, lastArrivalLocation, legs, fares, null,
                         numChanges);
                 trips.add(trip);
@@ -3461,9 +3821,8 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         if (trips.isEmpty())
             return new QueryTripsResult(header, QueryTripsResult.Status.NO_TRIPS);
 
-        final String[] context = (String[]) header.context;
-        return new QueryTripsResult(header, url.toString(), from, via, to,
-                new Context(commandLink(context[0], context[1], loadPath).toString()), trips);
+        setContextTimes(queryTripsContext, later, trips);
+        return new QueryTripsResult(header, url.toString(), from, via, to, queryTripsContext, trips);
     }
 
     private List<Point> processItdPathCoordinates(final XmlPullParser pp) throws XmlPullParserException, IOException {
@@ -3474,13 +3833,13 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         if ("WGS84".equals(ellipsoid)) {
             final String type = XmlPullUtil.valueTag(pp, "coordType");
             if (!"GEO_DECIMAL".equals(type))
-                throw new IllegalStateException("unknown type: " + type);
+                throw new InvalidDataException("unknown type: " + type);
             if (XmlPullUtil.test(pp, "itdCoordinateString")) {
                 path = processCoordinateStrings(pp, "itdCoordinateString");
             } else if (XmlPullUtil.test(pp, "itdCoordinateBaseElemList")) {
                 path = processCoordinateBaseElems(pp);
             } else {
-                throw new IllegalStateException(pp.getPositionDescription());
+                throw new InvalidDataException(pp.getPositionDescription());
             }
         } else {
             path = null;
@@ -3522,13 +3881,13 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         return path;
     }
 
-    private Point parseCoord(final String coordStr) {
+    private Point parseCoord(final String coordStr) throws ParserException {
         if (coordStr == null)
             return null;
 
         final String[] parts = coordStr.split(",");
         if (parts.length < 2)
-            throw new RuntimeException("cannot parse coordinate: " + coordStr);
+            throw new ParserException("cannot parse coordinate: " + coordStr);
         final double lat = Double.parseDouble(parts[1]);
         final double lon = Double.parseDouble(parts[0]);
         return Point.fromDouble(lat, lon);
@@ -3623,7 +3982,11 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         return super.parsePosition(position);
     }
 
-    private void appendLocationParams(final HttpUrl.Builder url, final Location location, final String paramSuffix) {
+    private void appendLocationParams(
+            final HttpUrl.Builder url,
+            final Location location,
+            final String paramSuffix
+    ) throws ParserException {
         if (location.type == LocationType.STATION && location.hasId()) {
             url.addEncodedQueryParameter("type_" + paramSuffix, "stop");
             url.addEncodedQueryParameter("name_" + paramSuffix,
@@ -3645,7 +4008,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
             url.addEncodedQueryParameter("name_" + paramSuffix,
                     ParserUtils.urlEncode(location.name, requestUrlEncoding));
         } else {
-            throw new IllegalArgumentException("cannot append location: " + location);
+            throw new InvalidDataException("cannot append location: " + location);
         }
     }
 
@@ -3657,7 +4020,10 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         WALKSPEED_MAP.put(WalkSpeed.FAST, "fast");
     }
 
-    private ResultHeader enterItdRequest(final XmlPullParser pp) throws XmlPullParserException, IOException {
+    private ResultHeader enterItdRequest(
+            final XmlPullParser pp,
+            final SessionContext sessionContext
+    ) throws XmlPullParserException, IOException {
         if (pp.getEventType() != XmlPullParser.START_DOCUMENT)
             throw new ParserException("start of document expected");
 
@@ -3686,8 +4052,11 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
             serverTime = 0;
         }
 
-        final ResultHeader header = new ResultHeader(network, SERVER_PRODUCT, serverVersion, serverId, serverTime,
-                sessionId);
+        final ResultHeader header = new ResultHeader(network, SERVER_PRODUCT, serverVersion, serverId, serverTime);
+
+        if (sessionContext != null) {
+            sessionContext.sessionId = sessionId;
+        }
 
         XmlPullUtil.enter(pp, "itdRequest");
 
@@ -3701,7 +4070,10 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
         return header;
     }
 
-    private ResultHeader enterEfa(final XmlPullParser pp) throws XmlPullParserException, IOException {
+    private ResultHeader enterEfa(
+            final XmlPullParser pp,
+            final SessionContext sessionContext
+    ) throws XmlPullParserException, IOException {
         if (pp.getEventType() != XmlPullParser.START_DOCUMENT)
             throw new ParserException("start of document expected");
 
@@ -3714,7 +4086,7 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
 
         if (XmlPullUtil.test(pp, "error")) {
             final String message = XmlPullUtil.valueTag(pp, "error");
-            throw new RuntimeException(message);
+            throw new ParserException(message);
         } else {
             final String now = XmlPullUtil.valueTag(pp, "now");
             final Calendar serverTime = new GregorianCalendar(timeZone);
@@ -3726,8 +4098,13 @@ public abstract class AbstractEfaProvider extends AbstractNetworkProvider {
             final String sessionId = params.get("sessionID");
             final String serverId = params.get("serverID");
 
-            final ResultHeader header = new ResultHeader(network, SERVER_PRODUCT, null, serverId,
-                    serverTime.getTimeInMillis(), new String[] { sessionId, requestId });
+            final ResultHeader header = new ResultHeader(
+                    network, SERVER_PRODUCT, null, serverId, serverTime.getTimeInMillis());
+
+            if (sessionContext != null) {
+                sessionContext.sessionId = sessionId;
+                sessionContext.requestId = requestId;
+            }
 
             return header;
         }

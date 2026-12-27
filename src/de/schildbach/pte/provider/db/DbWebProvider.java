@@ -24,6 +24,7 @@ import org.msgpack.core.MessagePacker;
 import org.msgpack.core.MessageUnpacker;
 
 import java.io.IOException;
+import java.io.Serial;
 import java.text.DateFormat;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
@@ -41,7 +42,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.StringJoiner;
 import java.util.TimeZone;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -85,6 +85,7 @@ import de.schildbach.pte.exception.ParserException;
 import de.schildbach.pte.util.GeoUtils;
 import de.schildbach.pte.util.HttpClient;
 import de.schildbach.pte.util.ParserUtils;
+import de.schildbach.pte.util.UicUtils;
 import okhttp3.HttpUrl;
 
 /**
@@ -177,9 +178,19 @@ public abstract class DbWebProvider extends DbProvider {
         }
     };
 
+    private static final Map<String, Product> REQUESTABLE_PRODUCTS_MAP = new LinkedHashMap<>() {
+        private static final long serialVersionUID = 6581845892244269924L;
+
+        {
+            putAll(PRODUCTS_MAP);
+            remove("ERSATZVERKEHR");
+            remove("UNKNOWN");
+        }
+    };
+
     private static final int DEFAULT_MAX_DEPARTURES = 100;
     private static final int DEFAULT_MAX_LOCATIONS = 50;
-    private static final int DEFAULT_MAX_DISTANCE = 10000;
+    private static final int DEFAULT_MAX_DISTANCE = 9999; // this is a MAGIC VALUE for do not use ???
 
     private final HttpUrl departureEndpoint;
     private final HttpUrl arrivalEndpoint;
@@ -341,7 +352,7 @@ public abstract class DbWebProvider extends DbProvider {
         if (products == null)
             return "\"ALL\"";
         return products.stream()
-                .flatMap(p -> PRODUCTS_MAP.entrySet().stream().filter(e -> e.getValue() == p))
+                .flatMap(p -> REQUESTABLE_PRODUCTS_MAP.entrySet().stream().filter(e -> e.getValue() == p))
                 .map(p -> "\"" + p.getKey() + "\"")
                 .collect(Collectors.joining(", "));
     }
@@ -362,6 +373,19 @@ public abstract class DbWebProvider extends DbProvider {
         return out;
     }
 
+    private static final int MAX_LOCATION_CACHE_SIZE = 500;
+    private Map<String, Location> locationsByExtIdCache = new LinkedHashMap<>(
+            MAX_LOCATION_CACHE_SIZE + 10, 1,
+            true) { // makes it a least recently used cache
+        @Serial
+        private static final long serialVersionUID = 7747429455696465635L;
+
+        @Override
+        protected boolean removeEldestEntry(final Entry<String, Location> eldest) {
+            return size() > MAX_LOCATION_CACHE_SIZE;
+        }
+    };
+
     private Location parseLocation(final JSONObject loc) {
         if (loc == null)
             return null;
@@ -369,11 +393,13 @@ public abstract class DbWebProvider extends DbProvider {
         final Location lid = parseLid(lidStr);
         final String id;
         final String bahnhofsInfoId;
+        final String extId;
         if (lid.type == LocationType.STATION) {
-            id = Optional.ofNullable(loc.optString("extId", null)).orElse(lid.id);
-            // bahnhofsInfoId = Optional.ofNullable(loc.optString("bahnhofsInfoId", null)).orElse(id);
+            extId = loc.optString("extId", null);
+            id = extId != null ? extId : lid.id;
             bahnhofsInfoId = loc.optString("bahnhofsInfoId", null);
         } else {
+            extId = null;
             id = lidStr;
             bahnhofsInfoId = null;
         }
@@ -383,13 +409,24 @@ public abstract class DbWebProvider extends DbProvider {
             coord = Point.fromDouble(latitude, loc.optDouble("lon"));
         }
 
-        return createLocation(
+        final Location location = createLocation(
                 lid.type,
                 id,
                 coord,
                 loc.optString("name", null),
                 parseProducts(loc.optJSONArray("products")),
                 bahnhofsInfoId);
+
+        if (location.type == LocationType.STATION && extId != null)
+            locationsByExtIdCache.put(extId, location);
+
+        return location;
+    }
+
+    private Location getCachedLocationByExtId(final String extId) {
+        if (extId == null)
+            return null;
+        return locationsByExtIdCache.get(extId);
     }
 
     private Destination parseDirection(final JSONObject verkehrsmittel, final LocationType type) {
@@ -417,6 +454,8 @@ public abstract class DbWebProvider extends DbProvider {
             return;
         for (int iMsg = 0; iMsg < msgs.length(); iMsg++) {
             final JSONObject msgObj = msgs.getJSONObject(iMsg);
+            final String priority = msgObj.optString("prioritaet", null);
+            final String type = msgObj.optString("type", null);
             final String title = msgObj.optString("ueberschrift", null);
             final String value = msgObj.optString("value", null);
             final String text = msgObj.optString("text", null);
@@ -430,10 +469,12 @@ public abstract class DbWebProvider extends DbProvider {
                     msg = msg + " " + teilstreckenHinweis;
                 if (prefix != null)
                     msg = prefix + msg;
-                if (title != null && this.messagesAsSimpleHtml)
+                if (title != null && messagesAsSimpleHtml)
                     msg = "<b>" + title + "</b><br>" + msg;
-                if (url != null && this.messagesAsSimpleHtml)
+                if (url != null && messagesAsSimpleHtml)
                     msg = msg + "<br><a href=\"" + url + "\">Info&#128279;</a>";
+                if ("HOCH".equals(priority) && messagesAsSimpleHtml)
+                    msg = "&#9888; " + msg;
                 messages.add(msg);
             }
         }
@@ -443,6 +484,7 @@ public abstract class DbWebProvider extends DbProvider {
             final JSONObject jny, final JSONArray zugattribute, final String operatorName,
             final String defaultTeilstreckenHinweis) throws JSONException {
         final List<String> messages = new ArrayList<>();
+        parseMessages(jny.optJSONArray("priorisierteMeldungen"), messages, null, defaultTeilstreckenHinweis);
         parseMessages(jny.optJSONArray("meldungen"), messages, null, defaultTeilstreckenHinweis);
         parseMessages(jny.optJSONArray("risNotizen"), messages, null, defaultTeilstreckenHinweis);
         final int numImportant = messages.size();
@@ -451,25 +493,7 @@ public abstract class DbWebProvider extends DbProvider {
             messages.add("&#8226; " + operatorName);
         if (zugattribute != null)
             parseMessages(zugattribute, messages, this.messagesAsSimpleHtml ? "&#8226; " : null, defaultTeilstreckenHinweis);
-        if (messages.isEmpty())
-            return null;
-        if (this.messagesAsSimpleHtml)
-            messages.add(0, LESS_IMPORTANT_HTML_SPLIT_MARKER);
-        final String s = join(this.messagesAsSimpleHtml ? "<br>" : " - ", messages);
-        if (numImportant == 0)
-            return s.replace(LESS_IMPORTANT_HTML_SPLIT_MARKER + "<br>", LESS_IMPORTANT_HTML_SPLIT_MARKER);
-        return s.replace("<br>" + LESS_IMPORTANT_HTML_SPLIT_MARKER, LESS_IMPORTANT_HTML_SPLIT_MARKER);
-    }
-
-    // replace with String.join() at some point
-    private static String join(final CharSequence delimiter, final Iterable<? extends CharSequence> elements) {
-        final StringJoiner joiner = new StringJoiner(delimiter);
-        elements.forEach(joiner::add);
-        return joiner.toString();
-    }
-
-    static class x {
-        x(final int i) {}
+        return createJourneyMessagesString(messages, numImportant);
     }
 
     private static final Set<String> bicycleAttributes = new HashSet<>() {
@@ -513,12 +537,13 @@ public abstract class DbWebProvider extends DbProvider {
             }
         }
         return new Line(
+                network,
                 null,
                 operator,
                 product,
                 getSaneLineShortName(product, shortName),
                 name,
-                deutscheBahnLineStyle(operator, product, name),
+                lineStyle(operator, product, name, null),
                 lineAttrs,
                 null);
     }
@@ -543,7 +568,10 @@ public abstract class DbWebProvider extends DbProvider {
         return 0;
     }
 
-    private Stop parseStop(final JSONObject stop, final Location fallbackLocation) throws JSONException {
+    private Stop parseStop(
+            final Date now,
+            final JSONObject stop,
+            final Location fallbackLocation) throws JSONException {
         final Position gleis = parsePosition(stop.optString("gleis", null));
         final Position ezGleis = parsePosition(stop.optString("ezGleis", null));
         final int cancelled = parseCancelled(stop);
@@ -566,7 +594,8 @@ public abstract class DbWebProvider extends DbProvider {
             abfahrtSollzeit = stop.optString("abfahrtsZeitpunkt", null);
             abfahrtEchtzeit = stop.optString("ezAbfahrtsZeitpunkt", null);
         }
-        return new Stop(
+        return createStop(
+                now,
                 stopLocation != null && stopLocation.id != null ? stopLocation : fallbackLocation,
                 parseIso8601NoOffset(ankunftSollzeit),
                 parseIso8601NoOffset(ankunftEchtzeit),
@@ -576,12 +605,12 @@ public abstract class DbWebProvider extends DbProvider {
                 gleis, ezGleis, (cancelled & 2) != 0);
     }
 
-    private List<Stop> parseStops(final JSONArray stops) throws JSONException {
+    private List<Stop> parseStops(final Date now, final JSONArray stops) throws JSONException {
         if (stops == null)
             return null;
         final List<Stop> out = new LinkedList<>();
         for (int iStop = 0; iStop < stops.length(); iStop++) {
-            out.add(parseStop(stops.getJSONObject(iStop), null));
+            out.add(parseStop(now, stops.getJSONObject(iStop), null));
         }
         return out;
     }
@@ -641,6 +670,7 @@ public abstract class DbWebProvider extends DbProvider {
     }
 
     private Trip.Public parseJourney(final JSONObject journey, final DbJourneyRef journeyRef) throws JSONException {
+        final Date now = new Date();
         Stop departureStop = null;
         Stop arrivalStop = null;
         final String reisetag = journey.getString("reisetag");
@@ -658,7 +688,7 @@ public abstract class DbWebProvider extends DbProvider {
             kategorie = firstHalt.optString("kategorie", journeyRef.productShortName);
             nummer = firstHalt.optString("nummer", journeyRef.serviceNumber);
         }
-        final List<Stop> intermediateStops = parseStops(halte);
+        final List<Stop> intermediateStops = parseStops(now, halte);
         if (intermediateStops != null && intermediateStops.size() >= 2) {
             final int size = intermediateStops.size();
             departureStop = intermediateStops.get(0);
@@ -669,7 +699,7 @@ public abstract class DbWebProvider extends DbProvider {
         final String defaultTeilstreckenHinweis = String.format("(%s - %s)",
                 departureStop.location.name, arrivalStop.location.name);
         final String message = parseJourneyMessages(
-                journey, journey.optJSONArray("zugattribute"), journeyRef.line.network,
+                journey, journey.optJSONArray("zugattribute"), journeyRef.line.operator,
                 defaultTeilstreckenHinweis);
         final Trip.Public leg = new Trip.Public(
                 journeyRef.line,
@@ -692,6 +722,7 @@ public abstract class DbWebProvider extends DbProvider {
             final @Nullable Location fallbackDeparture,
             final @Nullable Location fallbackArrival
     ) throws JSONException {
+        final Date now = new Date();
         final Stop departureStop;
         final Stop arrivalStop;
         final JSONObject verkehrsmittel = abschnitt.getJSONObject("verkehrsmittel");
@@ -699,7 +730,7 @@ public abstract class DbWebProvider extends DbProvider {
         final boolean isPublicTransportLeg = "PUBLICTRANSPORT".equals(typ);
         final JSONArray halte = abschnitt.optJSONArray("halte");
         final String adminID = !isPublicTransportLeg || halte == null ? null : halte.getJSONObject(0).optString("adminID", null);
-        final List<Stop> intermediateStops = parseStops(halte);
+        final List<Stop> intermediateStops = parseStops(now, halte);
         if (intermediateStops != null && intermediateStops.size() >= 2 && isPublicTransportLeg) {
             final int size = intermediateStops.size();
             departureStop = intermediateStops.get(0);
@@ -707,8 +738,8 @@ public abstract class DbWebProvider extends DbProvider {
             intermediateStops.remove(size - 1);
             intermediateStops.remove(0);
         } else {
-            departureStop = parseStop(abschnitt, fallbackDeparture);
-            arrivalStop = parseStop(abschnitt, fallbackArrival);
+            departureStop = parseStop(now, abschnitt, fallbackDeparture);
+            arrivalStop = parseStop(now, abschnitt, fallbackArrival);
         }
         if (isPublicTransportLeg) {
             final String produktGattung = verkehrsmittel.optString("produktGattung", null);
@@ -935,9 +966,6 @@ public abstract class DbWebProvider extends DbProvider {
             return new QueryTripsResult(this.resultHeader, QueryTripsResult.Status.SERVICE_DOWN);
         } catch (final JSONException x) {
             throw new ParserException("cannot parse json: '" + page + "' on " + url, x);
-        } catch (final IOException | RuntimeException e) {
-            log.error("queryTrips", e);
-            return new QueryTripsResult(this.resultHeader, QueryTripsResult.Status.SERVICE_DOWN);
         }
     }
 
@@ -966,9 +994,6 @@ public abstract class DbWebProvider extends DbProvider {
             return new QueryTripsResult(this.resultHeader, QueryTripsResult.Status.SERVICE_DOWN);
         } catch (final JSONException x) {
             throw new ParserException("cannot parse json: '" + page + "' on " + url, x);
-        } catch (final IOException | RuntimeException e) {
-            log.error("queryReloadTrip", e);
-            return new QueryTripsResult(this.resultHeader, QueryTripsResult.Status.SERVICE_DOWN);
         }
     }
 
@@ -981,7 +1006,7 @@ public abstract class DbWebProvider extends DbProvider {
             int maxLocations,
             final Set<Product> products) throws IOException {
         // TODO POIs not supported (?)
-        if (maxDistance == 0)
+        if (maxDistance == 0 || maxDistance > DEFAULT_MAX_DISTANCE)
             maxDistance = DEFAULT_MAX_DISTANCE;
         if (maxLocations == 0)
             maxLocations = DEFAULT_MAX_LOCATIONS;
@@ -994,7 +1019,7 @@ public abstract class DbWebProvider extends DbProvider {
                 .addQueryParameter("long", Double.toString(location.coord.getLonAsDouble()))
                 .addQueryParameter("radius", Integer.toString(maxDistance))
                 .addQueryParameter("maxNo", Integer.toString(maxLocations));
-        PRODUCTS_MAP.forEach((key, product) -> {
+        REQUESTABLE_PRODUCTS_MAP.forEach((key, product) -> {
             if (products == null || products.contains(product))
                 builder.addQueryParameter("product[]", key);
         });
@@ -1009,20 +1034,18 @@ public abstract class DbWebProvider extends DbProvider {
             return new NearbyLocationsResult(this.resultHeader, NearbyLocationsResult.Status.INVALID_ID);
         } catch (final JSONException x) {
             throw new ParserException("cannot parse json: '" + page + "' on " + url, x);
-        } catch (final IOException | RuntimeException e) {
-            log.error("queryNearbyLocations", e);
-            return new NearbyLocationsResult(this.resultHeader, NearbyLocationsResult.Status.SERVICE_DOWN);
         }
     }
 
     @Override
     public QueryDeparturesResult queryStationBoard(
-            final String stationId,
+            final Location station,
             @Nullable final Date time,
             final boolean arrivals,
             int maxDepartures,
             final EquivalentStationsMode equivsMode,
-            final Set<Product> products)
+            final Set<Product> products,
+            final boolean includeLinesAtStation)
             throws IOException {
         assertStationBoardMode(arrivals);
         // TODO only 1 hour of results returned, find secret parameter?
@@ -1031,6 +1054,7 @@ public abstract class DbWebProvider extends DbProvider {
         final Calendar c = new GregorianCalendar(timeZone);
         c.setTime(time);
 
+        final String stationId = station.id;
         final HttpUrl.Builder builder =
                 (arrivals ? this.arrivalEndpoint : this.departureEndpoint).newBuilder()
                 .addQueryParameter("datum", formatDate(c).toString())
@@ -1039,7 +1063,7 @@ public abstract class DbWebProvider extends DbProvider {
                 .addQueryParameter("ortId", formatLid(stationId))
                 .addQueryParameter("mitVias", "true")
                 .addQueryParameter("maxVias", "2");
-        PRODUCTS_MAP.forEach((key, product) -> {
+        REQUESTABLE_PRODUCTS_MAP.forEach((key, product) -> {
             if (products == null || products.contains(product))
                 builder.addQueryParameter("verkehrsmittel[]", key);
         });
@@ -1048,6 +1072,7 @@ public abstract class DbWebProvider extends DbProvider {
         String page = null;
         try {
             page = doRequest(url);
+            final Date now = new Date();
             final QueryDeparturesResult result = new QueryDeparturesResult(this.resultHeader);
             final JSONObject head = new JSONObject(page);
             final JSONArray deps = head.optJSONArray("entries");
@@ -1059,13 +1084,36 @@ public abstract class DbWebProvider extends DbProvider {
                     continue;
                 }
                 final String bahnhofsId = dep.getString("bahnhofsId");
-                final JSONArray vias = dep.optJSONArray("ueber");
-                final String bahnhofsName = Optional.ofNullable(vias).map(via -> via.optString(0)).orElse(null);
                 if (equivsMode == EquivalentStationsMode.USE_META && !stationId.equals(bahnhofsId)) {
                     continue;
                 }
-                final Location location = createLocation(LocationType.STATION, bahnhofsId, null, bahnhofsName, null, null);
-                StationDepartures stationDepartures = result.findStationDepartures(bahnhofsId);
+                final JSONArray vias = dep.optJSONArray("ueber");
+                // they do not deliver any information about the sub-station except the above bahnhofsId
+                // try to obtain information about the station via (eventually cached) API call using the extId
+                Location location = getLocationByExtId(bahnhofsId);
+                if (location == null) {
+                    // for some stations they do not find it via the extId like Frankfurt Hbf Tief, try using the name of the station
+                    final String firstViaName = Optional.ofNullable(vias).map(via -> via.optString(0)).orElse(null);
+                    if (firstViaName != null)
+                        location = queryStationByName(firstViaName);
+                    if (location == null || !location.id.equals(bahnhofsId)) {
+                        // create a fallback missing many details
+                        // we have a name and the extId
+                        // for the same station use the coordinates from the requested station
+                        Point coord = station.coord;
+                        if (coord != null && !bahnhofsId.equals(stationId)) {
+                            // create a fake coordinate just beside the original
+                            coord = GeoUtils.getRemotePoint(coord,
+                                    bahnhofsId.hashCode() % 360,
+                                    ((firstViaName == null ? 0 : firstViaName.hashCode() % 2) + 1) * 30);
+                        }
+                        location = createLocation(LocationType.STATION, bahnhofsId, coord, firstViaName, null, null);
+                        // we have tried hard, but no chance to get the real data, put into the cache anyway
+                        locationsByExtIdCache.put(bahnhofsId, location);
+                    }
+                }
+
+                StationDepartures stationDepartures = result.findStationDepartures(location);
                 if (stationDepartures == null) {
                     stationDepartures = new StationDepartures(location, new ArrayList<>(8), null);
                     result.stationDepartures.add(stationDepartures);
@@ -1094,12 +1142,13 @@ public abstract class DbWebProvider extends DbProvider {
 //                    continue;
                 final Position plannedPosition = parsePosition(dep.optString("gleis", null));
                 final Position predictedPosition = parsePosition(dep.optString("ezGleis", null));
-                final Departure departure = new Departure(
+                final Departure departure = createDeparture(
+                        now,
                         arrivals,
                         parseIso8601NoOffset(dep.optString("zeit", null)),
                         parseIso8601NoOffset(dep.optString("ezZeit", null)),
-                        line,
                         plannedPosition, predictedPosition,
+                        line,
                         new Destination(destinationName, createLocation(LocationType.STATION, null, null, destinationName, null, null)),
                         cancelled,
                         null,
@@ -1123,9 +1172,6 @@ public abstract class DbWebProvider extends DbProvider {
             return new QueryDeparturesResult(this.resultHeader, QueryDeparturesResult.Status.INVALID_STATION);
         } catch (final JSONException x) {
             throw new ParserException("cannot parse json: '" + page + "' on " + url, x);
-        } catch (final IOException | RuntimeException e) {
-            log.error("queryDepartures", e);
-            return new QueryDeparturesResult(this.resultHeader, QueryDeparturesResult.Status.SERVICE_DOWN);
         }
     }
 
@@ -1183,9 +1229,70 @@ public abstract class DbWebProvider extends DbProvider {
             return new SuggestLocationsResult(this.resultHeader, locations);
         } catch (final JSONException x) {
             throw new ParserException("cannot parse json: '" + page + "' on " + url, x);
-        } catch (final IOException | RuntimeException e) {
-            log.error("error getting locations", e);
-            return new SuggestLocationsResult(this.resultHeader, SuggestLocationsResult.Status.SERVICE_DOWN);
+        }
+    }
+
+    private Location queryStationByExtId(final String extId) throws IOException {
+        final HttpUrl url = this.locationsEndpoint.newBuilder()
+                .addQueryParameter("suchbegriff", extId)
+                .addQueryParameter("typ", "HALTESTELLEN")
+                .addQueryParameter("limit", "10")
+                .build();
+        String page = null;
+        try {
+            page = doRequest(url);
+
+            final JSONArray locs = new JSONArray(page);
+            for (int iLoc = 0; iLoc < locs.length(); iLoc++) {
+                final JSONObject jsonL = locs.getJSONObject(iLoc);
+                final String foundExtId = jsonL.optString("extId", null);
+                if (foundExtId == null || !foundExtId.equals(extId))
+                    continue;
+                final Location loc = parseLocation(jsonL);
+                if (loc != null)
+                    return loc;
+            }
+            return null;
+        } catch (final JSONException x) {
+            throw new ParserException("cannot parse json: '" + page + "' on " + url, x);
+        }
+    }
+
+    private Location queryStationByName(final String name) throws IOException {
+        final HttpUrl url = this.locationsEndpoint.newBuilder()
+                .addQueryParameter("suchbegriff", name)
+                .addQueryParameter("typ", "HALTESTELLEN")
+                .addQueryParameter("limit", "10")
+                .build();
+        String page = null;
+        try {
+            page = doRequest(url);
+
+            final JSONArray locs = new JSONArray(page);
+            for (int iLoc = 0; iLoc < locs.length(); iLoc++) {
+                final JSONObject jsonL = locs.getJSONObject(iLoc);
+                final String foundName = jsonL.optString("name", null);
+                if (foundName == null || !foundName.equals(name))
+                    continue;
+                final Location loc = parseLocation(jsonL);
+                if (loc != null)
+                    return loc;
+            }
+            return null;
+        } catch (final JSONException x) {
+            throw new ParserException("cannot parse json: '" + page + "' on " + url, x);
+        }
+    }
+
+    private Location getLocationByExtId(final String extId) {
+        final Location cachedLocation = getCachedLocationByExtId(extId);
+        if (cachedLocation != null)
+            return cachedLocation;
+        try {
+            return queryStationByExtId(extId);
+        } catch (final IOException ioe) {
+            log.error("getLocationByExtId failed", ioe);
+            return null;
         }
     }
 
@@ -1249,9 +1356,6 @@ public abstract class DbWebProvider extends DbProvider {
             return new QueryJourneyResult(this.resultHeader, QueryJourneyResult.Status.SERVICE_DOWN);
         } catch (final JSONException x) {
             throw new ParserException("cannot parse json: '" + page + "' on " + url, x);
-        } catch (final IOException | RuntimeException e) {
-            log.error("queryJourney", e);
-            return new QueryJourneyResult(this.resultHeader, QueryJourneyResult.Status.SERVICE_DOWN);
         }
     }
 
@@ -1517,6 +1621,7 @@ public abstract class DbWebProvider extends DbProvider {
                         vehicleData.wagonLabel = wagonIdentificationNumber <= 0 ? null : Integer.toString(wagonIdentificationNumber);
 
                         vehicleData.vehicleIdentification = vehicle.optString("vehicleID", null);
+                        vehicleData.vehicleTypeName = UicUtils.uicToTypeName(vehicleData.vehicleIdentification);
 
                         final JSONObject platformPosition = vehicle.optJSONObject("platformPosition");
                         if (platformPosition != null) {

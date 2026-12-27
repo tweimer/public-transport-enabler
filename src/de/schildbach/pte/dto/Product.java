@@ -21,7 +21,11 @@ import org.msgpack.core.MessagePacker;
 import org.msgpack.core.MessageUnpacker;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Set;
 
 import de.schildbach.pte.util.MessagePackUtils;
@@ -30,18 +34,18 @@ import de.schildbach.pte.util.MessagePackUtils;
  * @author Andreas Schildbach
  */
 public enum Product {
-    UNKNOWN('?'),
-    HIGH_SPEED_TRAIN('I'),
-    REGIONAL_TRAIN('R'),
-    SUBURBAN_TRAIN('S'),
-    SUBWAY('U'),
-    TRAM('T'),
-    BUS('B'),
-    FERRY('F'),
-    CABLECAR('C'),
-    ON_DEMAND('P'),
-    COACH('H'),
-    REPLACEMENT_SERVICE('E');
+    UNKNOWN('?', 100),
+    HIGH_SPEED_TRAIN('I', 1),
+    REGIONAL_TRAIN('R', 2),
+    SUBURBAN_TRAIN('S', 3),
+    SUBWAY('U', 10),
+    TRAM('T', 11),
+    BUS('B', 20),
+    REPLACEMENT_SERVICE('E', 21),
+    ON_DEMAND('P', 22),
+    COACH('H', 23),
+    FERRY('F', 30),
+    CABLECAR('C', 31);
 
     private static EnumSet<Product> Join(final EnumSet<Product> a, final EnumSet<Product> b) {
         final EnumSet<Product> s = EnumSet.copyOf(a);
@@ -60,6 +64,11 @@ public enum Product {
     public static final Set<Product> ALL_EXCEPT_HIGHSPEED_AND_ONDEMAND = EnumSet
             .complementOf(Join(EnumSet.of(HIGH_SPEED_TRAIN, COACH, ON_DEMAND), NON_SELECTABLE));
 
+    public static final EnumSet<Product> RAILWAY_PRODUCTS = EnumSet.of(
+            HIGH_SPEED_TRAIN,
+            REGIONAL_TRAIN,
+            SUBURBAN_TRAIN);
+
     public static final EnumSet<Product> TRAIN_PRODUCTS = EnumSet.of(
             HIGH_SPEED_TRAIN,
             REGIONAL_TRAIN,
@@ -75,9 +84,23 @@ public enum Product {
             ON_DEMAND);
 
     public final char code;
+    private final int order;
 
-    Product(final char code) {
+    Product(final char code, final int order) {
         this.code = code;
+        this.order = order;
+    }
+
+    public static final Comparator<Product> NATURAL_ORDER = Comparator.comparingInt(p -> p.order);
+
+    public static List<Product> sortNaturally(final Collection<Product> products) {
+        final ArrayList<Product> productsList = new ArrayList<>(products);
+        productsList.sort(Product.NATURAL_ORDER);
+        return productsList;
+    }
+
+    public boolean isRailway() {
+        return RAILWAY_PRODUCTS.contains(this);
     }
 
     public boolean isTrain() {
@@ -111,6 +134,10 @@ public enum Product {
             throw new IllegalArgumentException("unknown code: '" + code + "'");
     }
 
+    public static Set<Product> fromCodes(final String codes) {
+        return codes == null ? null : fromCodes(codes.toCharArray());
+    }
+
     public static Set<Product> fromCodes(final char[] codes) {
         if (codes == null)
             return null;
@@ -119,6 +146,10 @@ public enum Product {
         for (final char c : codes)
             products.add(fromCode(c));
         return products;
+    }
+
+    public static String toCodesString(final Set<Product> products) {
+        return products == null ? null : String.valueOf(toCodes(products));
     }
 
     public static char[] toCodes(final Set<Product> products) {

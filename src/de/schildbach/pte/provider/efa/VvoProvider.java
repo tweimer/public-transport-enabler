@@ -23,6 +23,7 @@ import de.schildbach.pte.NetworkId;
 import de.schildbach.pte.dto.Line;
 import de.schildbach.pte.dto.Product;
 
+import de.schildbach.pte.exception.ParserException;
 import okhttp3.HttpUrl;
 
 import java.nio.charset.StandardCharsets;
@@ -41,7 +42,7 @@ public class VvoProvider extends AbstractEfaProvider {
     }
 
     public VvoProvider(final HttpUrl apiBase) {
-        super(NetworkId.VVO, apiBase, null, null, STOP_FINDER_ENDPOINT, COORD_ENDPOINT, null, null);
+        super(NetworkId.VVO, true, apiBase, null, null, STOP_FINDER_ENDPOINT, COORD_ENDPOINT, null, null);
         setRequestUrlEncoding(StandardCharsets.UTF_8);
         setSessionCookieName("VVO-EFA");
     }
@@ -49,35 +50,37 @@ public class VvoProvider extends AbstractEfaProvider {
     private static final Pattern P_C_LINE = Pattern.compile("C\\d{1,2}");
 
     @Override
-    protected Line parseLine(final @Nullable String id, final @Nullable String network, final @Nullable String mot,
+    protected Line parseLine(
+            final @Nullable String id, final @Nullable String network, final @Nullable String mot,
             final @Nullable String symbol, final @Nullable String name, final @Nullable String longName,
-            final @Nullable String trainType, final @Nullable String trainNum, final @Nullable String trainName) {
+            final @Nullable String trainType, final @Nullable String trainNum, final @Nullable String trainName
+    ) throws ParserException {
         if ("0".equals(mot)) {
             if ("Twoje Linie Kolejowe".equals(trainName) && symbol != null)
-                return new Line(id, network, Product.HIGH_SPEED_TRAIN, "TLK" + symbol);
+                return newLine(id, network, Product.HIGH_SPEED_TRAIN, "TLK" + symbol);
 
             if ("Regionalbahn".equals(trainName) && trainNum == null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, null);
+                return newLine(id, network, Product.REGIONAL_TRAIN, null);
             if ("Ostdeutsche Eisenbahn GmbH".equals(longName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "OE");
+                return newLine(id, network, Product.REGIONAL_TRAIN, "OE");
             if ("Meridian".equals(longName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "M");
+                return newLine(id, network, Product.REGIONAL_TRAIN, "M");
             if ("trilex".equals(longName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "TLX");
+                return newLine(id, network, Product.REGIONAL_TRAIN, "TLX");
             if ("Trilex".equals(trainName) && trainNum == null)
-                return new Line(id, network, Product.REGIONAL_TRAIN, "TLX");
+                return newLine(id, network, Product.REGIONAL_TRAIN, "TLX");
             if ("U28".equals(symbol) || "U 28".equals(symbol)) // Nationalparkbahn
-                return new Line(id, network, Product.REGIONAL_TRAIN, "U28");
+                return newLine(id, network, Product.REGIONAL_TRAIN, "U28");
             if ("SB 71".equals(symbol)) // Städtebahn Sachsen
-                return new Line(id, network, Product.REGIONAL_TRAIN, "SB71");
+                return newLine(id, network, Product.REGIONAL_TRAIN, "SB71");
             if ("RB 71".equals(symbol))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "RB71");
+                return newLine(id, network, Product.REGIONAL_TRAIN, "RB71");
 
             if (symbol != null && P_C_LINE.matcher(symbol).matches())
-                return new Line(id, network, Product.TRAM, symbol);
+                return newLine(id, network, Product.TRAM, symbol);
 
             if ("Fernbus".equals(trainName) && trainNum == null)
-                return new Line(id, network, Product.BUS, trainName);
+                return newLine(id, network, Product.BUS, trainName);
         }
 
         return super.parseLine(id, network, mot, symbol, name, longName, trainType, trainNum, trainName);

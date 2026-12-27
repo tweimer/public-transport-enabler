@@ -21,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 
 import javax.annotation.Nullable;
 
@@ -30,6 +31,7 @@ import de.schildbach.pte.dto.Product;
 import de.schildbach.pte.dto.Style;
 import de.schildbach.pte.dto.TripOptions;
 
+import de.schildbach.pte.exception.ParserException;
 import okhttp3.HttpUrl;
 
 /**
@@ -47,16 +49,10 @@ public class WienProvider extends AbstractEfaProvider {
     }
 
     @Override
-    protected void appendTripRequestParameters(
-            final HttpUrl.Builder url, final Location from,
-            final @Nullable Location via, final Location to, final Date time, final boolean dep,
-            final @Nullable TripOptions options, final boolean loadPath) {
-        super.appendTripRequestParameters(url, from, via, to, time, dep, options, loadPath);
-        if (options != null && options.products != null) {
-            for (final Product p : options.products) {
-                if (p == Product.BUS)
-                    url.addEncodedQueryParameter("inclMOT_11", "on"); // night bus
-            }
+    protected void appendProductParameters(final HttpUrl.Builder url, final Set<Product> products) {
+        super.appendProductParameters(url, products);
+        if (products != null && products.contains(Product.BUS)) {
+            url.addEncodedQueryParameter("inclMOT_11", "on"); // night bus
         }
     }
 

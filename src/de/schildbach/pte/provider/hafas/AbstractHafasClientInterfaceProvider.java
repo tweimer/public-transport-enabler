@@ -22,6 +22,7 @@ import static de.schildbach.pte.util.Preconditions.checkState;
 import static java.util.Objects.requireNonNull;
 
 import java.io.IOException;
+import java.io.Serial;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -37,6 +38,7 @@ import java.util.EnumSet;
 import java.util.GregorianCalendar;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
@@ -60,11 +62,13 @@ import org.msgpack.core.MessagePacker;
 import org.msgpack.core.MessageUnpacker;
 
 import de.schildbach.pte.NetworkId;
+import de.schildbach.pte.Standard;
 import de.schildbach.pte.dto.Departure;
 import de.schildbach.pte.dto.Destination;
 import de.schildbach.pte.dto.Fare;
 import de.schildbach.pte.dto.JourneyRef;
 import de.schildbach.pte.dto.Line;
+import de.schildbach.pte.dto.LineDestination;
 import de.schildbach.pte.dto.Location;
 import de.schildbach.pte.dto.LocationType;
 import de.schildbach.pte.dto.NearbyLocationsResult;
@@ -323,14 +327,18 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
 
     @Override
     public QueryDeparturesResult queryStationBoard(
-            final String stationId,
+            final Location station,
             final @Nullable Date time,
             final boolean arrivals,
             final int maxEvents,
             final EquivalentStationsMode equivsMode,
-            final Set<Product> products) throws IOException {
+            final Set<Product> products,
+            final boolean includeLinesAtStation) throws IOException {
         assertStationBoardMode(arrivals);
-        return jsonStationBoard(stationId, time, arrivals, maxEvents, equivsMode, products);
+        return jsonStationBoard(station.id, time, arrivals, maxEvents, equivsMode, products,
+                // false // includeLinesAtStation -- force off, because it would cause too many requests
+                true // includeLinesAtStation -- on, because we use a cache now
+        );
     }
 
     @Override
@@ -555,27 +563,50 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
         }
     }
 
+    protected boolean supportsStationBoardKeepDistinct() {
+        return false;
+    }
+
+    protected boolean supportsStationBoardEquivs() {
+        return true;
+    }
+
     protected final QueryDeparturesResult jsonStationBoard(
             final String stationId,
             final @Nullable Date time,
             final boolean arrivals,
             int maxEvents,
-            final EquivalentStationsMode equivsMode,
-            final Set<Product> products) throws IOException {
+            EquivalentStationsMode equivsMode,
+            final Set<Product> products,
+            final boolean includeLinesAtStation) throws IOException {
+        final Date now = new Date();
         final boolean canStbFltrEquiv = apiLevel <= 18;
         if (maxEvents == 0)
             maxEvents = DEFAULT_MAX_BOARD_EVENTS;
+        //  DEP: Departure board as configured in HAFAS (i.e. uncontrollably never the same)
+        //  DEP_EQUIVS: Departure board with all journeys at any masts and equivalent stops
+        //  DEP_MAST: Departure board at mast
+        //  DEP_STATION: Departure board with all journeys at any masts of the requested station
+        final String requestType;
         final boolean stbFltrEquiv;
-        if (equivsMode != EquivalentStationsMode.USE_META) {
-            stbFltrEquiv = false;
-        } else if (canStbFltrEquiv) {
-            stbFltrEquiv = true;
+        if (canStbFltrEquiv) {
+            requestType = "";
+            stbFltrEquiv = equivsMode != EquivalentStationsMode.KEEP_DISTINCT;
         } else {
             stbFltrEquiv = false;
-            final int raisedMaxEvents = maxEvents * 4;
-            log.info("stbFltrEquiv workaround in effect: querying for {} departures rather than {}",
-                    raisedMaxEvents, maxEvents);
-            maxEvents = raisedMaxEvents;
+            if (equivsMode == EquivalentStationsMode.KEEP_DISTINCT && !supportsStationBoardKeepDistinct())
+                equivsMode = EquivalentStationsMode.META_IF_SAME_NAME;
+            if (equivsMode == EquivalentStationsMode.KEEP_DISTINCT) {
+                // requestType = "_MAST";
+                requestType = "_STATION";
+            } else {
+                // requestType = "_STATION";
+                requestType = supportsStationBoardEquivs() ? "_EQUIVS" : ""; // use EQUIVS mode or fall back to as configured in HAFAS
+                final int raisedMaxEvents = maxEvents * 4;
+                log.info("stbFltrEquiv workaround in effect: querying for {} departures rather than {}",
+                        raisedMaxEvents, maxEvents);
+                maxEvents = raisedMaxEvents;
+            }
         }
 
         final Calendar c = new GregorianCalendar(timeZone);
@@ -585,7 +616,7 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
         final String normalizedStationId = normalizeStationId(stationId);
         final String maxJny = Integer.toString(maxEvents);
         final String request = wrapJsonApiRequest("StationBoard",
-                "{\"type\":\"" + (arrivals ? "ARR" : "DEP") + "\"," //
+                "{\"type\":\"" + (arrivals ? "ARR" : "DEP") + requestType + "\"," //
                 + "\"date\":\"" + jsonDate + "\"," //
                 + "\"time\":\"" + jsonTime + "\"," //
                 + "\"stbLoc\":{\"type\":\"S\"," + "\"state\":\"F\"," // F/M
@@ -676,6 +707,34 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
                 xProdX = "dProdX";
             }
 
+            final JSONArray locRefL = res.optJSONArray("locRefL");
+            if (locRefL != null) {
+                for (int locRefIndex = 0; locRefIndex < locRefL.length(); ++locRefIndex) {
+                    final int locX = locRefL.getInt(locRefIndex);
+                    final JSONObject loc = (JSONObject) locList.get(locX);
+                    final JSONArray locPrefL = loc.optJSONArray("pRefL");
+                    if (locPrefL != null) {
+                        final HashMap<Integer, MetaLocation> metaLocsByIndex = equivsMode == EquivalentStationsMode.KEEP_DISTINCT ? null : new HashMap<>();
+                        final boolean alwaysUseMeta = equivsMode == EquivalentStationsMode.USE_META;
+                        final LocationAndName locationAndName = parseLoc(locList, locX, metaLocsByIndex, alwaysUseMeta, crdSysList, locList);
+                        final Location location = loc(locationAndName);
+                        checkState(location != null && location.type == LocationType.STATION);
+                        final StationDepartures stationDepartures = findStationDepartures(result.stationDepartures, location);
+                        if (stationDepartures == null) {
+                            final List<LineDestination> stationLines = new LinkedList<>();
+                            for (int pRefIndex = 0; pRefIndex < locPrefL.length(); ++pRefIndex) {
+                                final int pRef = locPrefL.getInt(pRefIndex);
+                                stationLines.add(new LineDestination(lines.get(pRef), null));
+                            }
+                            result.stationDepartures.add(new StationDepartures(
+                                    location,
+                                    new ArrayList<Departure>(8),
+                                    stationLines));
+                        }
+                    }
+                }
+            }
+
             final JSONArray jnyList = res.optJSONArray("jnyL");
             if (jnyList != null) {
                 for (int iJny = 0; iJny < jnyList.length(); iJny++) {
@@ -701,18 +760,33 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
 
                     final HashMap<Integer, MetaLocation> metaLocsByIndex = equivsMode == EquivalentStationsMode.KEEP_DISTINCT ? null : new HashMap<>();
                     final boolean alwaysUseMeta = equivsMode == EquivalentStationsMode.USE_META;
-                    final LocationAndName locationAndName = parseLoc(locList, stbStop.getInt("locX"), metaLocsByIndex, alwaysUseMeta, crdSysList, locList);
+                    final int locX = stbStop.getInt("locX");
+                    final LocationAndName locationAndName = parseLoc(locList, locX, metaLocsByIndex, alwaysUseMeta, crdSysList, locList);
                     final Location location = loc(locationAndName);
                     checkState(location != null && location.type == LocationType.STATION);
                     if (equivsMode == EquivalentStationsMode.KEEP_DISTINCT && !location.id.equals(stationId))
                         continue;
+
+                    StationDepartures stationDepartures = findStationDepartures(result.stationDepartures, location);
+                    if (stationDepartures == null) {
+                        final JSONArray locPrefL = ((JSONObject) locList.get(locX)).optJSONArray("pRefL");
+                        if (locPrefL != null) {
+                            final List<LineDestination> stationLines = new LinkedList<>();
+                            for (int pRefIndex = 0; pRefIndex < locPrefL.length(); ++pRefIndex) {
+                                final int pRef = locPrefL.getInt(pRefIndex);
+                                stationLines.add(new LineDestination(lines.get(pRef), null));
+                            }
+                            stationDepartures = new StationDepartures(location, new ArrayList<Departure>(8), stationLines);
+                            result.stationDepartures.add(stationDepartures);
+                        }
+                    }
 
                     final String jnyDirTxt = jny.optString("dirTxt", null);
                     final Location splitDirectionLocation;
                     final Location plainDirectionLocation;
                     if (jnyDirTxt != null) {
                         String[] splitJnyDirTxt;
-                        splitJnyDirTxt = splitDirectionName(jnyDirTxt, line);
+                        splitJnyDirTxt = splitDirectionNameIntern(jnyDirTxt, line);
                         splitDirectionLocation = new Location(LocationType.DIRECTION, null, splitJnyDirTxt[0], splitJnyDirTxt[1]);
                         splitJnyDirTxt = noPlaceStationName(jnyDirTxt);
                         plainDirectionLocation = new Location(LocationType.DIRECTION, null, splitJnyDirTxt[0], splitJnyDirTxt[1]);
@@ -724,7 +798,9 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
                     Destination altDestination = null;
                     final boolean destinationIsCommonlyDirection = isStationBoardDestinationCommonlyDirection();
                     final JSONArray prodL = jny.optJSONArray("prodL");
-                    if (prodL != null && prodL.length() > 0) {
+                    if (plainDirectionLocation != null && Standard.doNotSplitDirectionNames) {
+                        destination = new Destination(jnyDirTxt, plainDirectionLocation, false);
+                    } else if (prodL != null && prodL.length() > 0) {
                         // use terminal of first product
                         // for arrivals use the "fLocX" (from-location index)
                         // however, this points to the station just before the current station, not the first of that line
@@ -805,21 +881,23 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
 
                     if (line != null) {
                         final String journeyId = jny.optString("jid", null);
-                        final Departure departure = new Departure(
+                        final Departure departure = createDeparture(
+                                now,
                                 arrivals,
-                                plannedTime,
-                                predictedTime,
-                                line,
+                                plannedTime, predictedTime,
                                 plannedPosition, predictedPosition,
+                                line,
                                 destination,
                                 cancelled,
                                 null,
                                 message,
                                 journeyId == null ? null : new HafasJourneyRef(journeyId));
 
-                        StationDepartures stationDepartures = findStationDepartures(result.stationDepartures, location);
                         if (stationDepartures == null) {
-                            stationDepartures = new StationDepartures(location, new ArrayList<>(8), null);
+                            final List<LineDestination> stationLines = new LinkedList<>();
+                            if (includeLinesAtStation)
+                                jsonLocationLines(location, stationLines);
+                            stationDepartures = new StationDepartures(location, new ArrayList<>(8), stationLines);
                             result.stationDepartures.add(stationDepartures);
                         }
 
@@ -942,6 +1020,7 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
     }
 
     protected final List<Trip.Public> jsonPublicLeg(
+            final Date now,
             final JSONObject jny,
             final boolean splitSubJourneys,
             final Stop aDepartureStop, final Stop aArrivalStop,
@@ -999,8 +1078,8 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
                 final int dirTIdx = dirEntry.getInt("tIdx");
                 final int arrivalStopIndex = stopLIndexMap.get(dirTIdx);
 
-                final Stop departureStop = parseJsonStop(stopList.getJSONObject(departureStopIndex), locList, crdSysList, cal, baseDate, true);
-                final Stop arrivalStop = parseJsonStop(stopList.getJSONObject(arrivalStopIndex), locList, crdSysList, cal, baseDate, true);
+                final Stop departureStop = parseJsonStop(now, stopList.getJSONObject(departureStopIndex), locList, crdSysList, cal, baseDate, true);
+                final Stop arrivalStop = parseJsonStop(now, stopList.getJSONObject(arrivalStopIndex), locList, crdSysList, cal, baseDate, true);
 
                 final List<Stop> intermediateStops;
                 final int numIntermediates = arrivalStopIndex - departureStopIndex - 1;
@@ -1008,7 +1087,7 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
                     intermediateStops = new ArrayList<>(numIntermediates);
                     for (int iStop = departureStopIndex + 1; iStop < arrivalStopIndex; iStop++) {
                         final JSONObject stop = stopList.getJSONObject(iStop);
-                        final Stop intermediateStop = parseJsonStop(stop, locList, crdSysList, cal, baseDate, false);
+                        final Stop intermediateStop = parseJsonStop(now, stop, locList, crdSysList, cal, baseDate, false);
                         intermediateStops.add(intermediateStop);
                     }
                 } else {
@@ -1028,7 +1107,7 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
                 }
                 if (line == null)
                     line = lines.get(prodL.getJSONObject(0).getInt("prodX"));
-                final String[] splitDirTxt = splitDirectionName(dirTxt, line);
+                final String[] splitDirTxt = splitDirectionNameIntern(dirTxt, line);
                 final Destination destination = new Destination(dirTxt, new Location(LocationType.DIRECTION, null, splitDirTxt[0], splitDirTxt[1]));
 
                 final Trip.Public newLeg = new Trip.Public(
@@ -1049,7 +1128,7 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
 
             final Destination destination;
             if (dirTxt != null) {
-                final String[] splitDirTxt = splitDirectionName(dirTxt, line);
+                final String[] splitDirTxt = splitDirectionNameIntern(dirTxt, line);
                 destination = new Destination(dirTxt, new Location(LocationType.DIRECTION, null, splitDirTxt[0], splitDirTxt[1]));
             } else {
                 destination = null;
@@ -1062,13 +1141,13 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
                 // at least we don't understand the meaning yet
                 // checkState(stopList.length() >= 2);
                 if (departureStop == null)
-                    departureStop = parseJsonStop(stopList.getJSONObject(0), locList, crdSysList, cal, baseDate, false);
+                    departureStop = parseJsonStop(now, stopList.getJSONObject(0), locList, crdSysList, cal, baseDate, false);
                 if (arrivalStop == null)
-                    arrivalStop = parseJsonStop(stopList.getJSONObject(stopList.length() - 1), locList, crdSysList, cal, baseDate, false);
+                    arrivalStop = parseJsonStop(now, stopList.getJSONObject(stopList.length() - 1), locList, crdSysList, cal, baseDate, false);
                 intermediateStops = new ArrayList<>(stopList.length());
                 for (int iStop = 1; iStop < stopList.length() - 1; iStop++) {
                     final JSONObject stop = stopList.getJSONObject(iStop);
-                    final Stop intermediateStop = parseJsonStop(stop, locList, crdSysList, cal, baseDate, false);
+                    final Stop intermediateStop = parseJsonStop(now, stop, locList, crdSysList, cal, baseDate, false);
                     intermediateStops.add(intermediateStop);
                 }
             } else {
@@ -1095,6 +1174,7 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
             final Set<Product> products, final WalkSpeed walkSpeed,
             final Integer maxWalkDistanceMeters,
             final Integer minTransferTimeMinutes) throws IOException {
+        final Date now = new Date();
         final Calendar c = new GregorianCalendar(timeZone);
         c.setTime(time);
 
@@ -1201,15 +1281,15 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
                     final String secType = sec.getString("type");
 
                     final JSONObject secDep = sec.getJSONObject("dep");
-                    final Stop departureStop = parseJsonStop(secDep, locList, crdSysList, c, baseDate, false);
+                    final Stop departureStop = parseJsonStop(now, secDep, locList, crdSysList, c, baseDate, false);
 
                     final JSONObject secArr = sec.getJSONObject("arr");
-                    final Stop arrivalStop = parseJsonStop(secArr, locList, crdSysList, c, baseDate, false);
+                    final Stop arrivalStop = parseJsonStop(now, secArr, locList, crdSysList, c, baseDate, false);
 
                     final Trip.Leg leg;
                     if (SECTION_TYPE_JOURNEY.equals(secType) || SECTION_TYPE_TELE_TAXI.equals(secType)) {
                         final JSONObject jny = sec.getJSONObject("jny");
-                        final List<Trip.Public> onlyOnePublic = jsonPublicLeg(
+                        final List<Trip.Public> onlyOnePublic = jsonPublicLeg(now,
                                 jny, false, departureStop, arrivalStop,
                                 common, lines, locList, crdSysList,
                                 encodedPolylines, remarks, hims, c, baseDate);
@@ -1379,7 +1459,7 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
                     ctxRecon = recon.getString("ctx");
                 }
                 final Trip trip = new Trip(
-                        new Date(),
+                        now,
                         ctxRecon.split("#")[0],
                         new HafasTripRef(network, from, via, to, ctxRecon),
                         tripFrom, tripTo, legs,
@@ -1489,6 +1569,7 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
             final HafasJourneyRef journeyRef,
             final boolean splitSubJourneys,
             final boolean loadPath) throws IOException {
+        final Date now = new Date();
         final String request = wrapJsonApiRequest("JourneyDetails", "{" //
                         + "\"jid\":\"" + journeyRef.jid + "\"," //
                         + "\"getPasslist\":true,\"getPolyline\":" + (Boolean.toString(loadPath)) + "}", //
@@ -1559,7 +1640,7 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
             ParserUtils.parseIsoDate(c, journey.getString("date"));
             final Date baseDate = c.getTime();
 
-            final List<Trip.Public> journeyLegs = jsonPublicLeg(
+            final List<Trip.Public> journeyLegs = jsonPublicLeg(now,
                     journey, splitSubJourneys, null, null,
                     common, lines, locList, crdSysList,
                     encodedPolylines, remarks, hims, c, baseDate);
@@ -1672,13 +1753,13 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
             final String errTxt = serverInfo.optString("errTxt");
             final String msg = "err=" + err + ", errTxt=\"" + errTxt + "\"";
             log.info("ServerInfo error: {}, ignoring", msg);
-            return new ResultHeader(network, SERVER_PRODUCT, serverVersion, null, 0, null);
+            return new ResultHeader(network, SERVER_PRODUCT, serverVersion, null, 0);
         }
         final JSONObject res = serverInfo.getJSONObject("res");
         final Calendar c = new GregorianCalendar(timeZone);
         ParserUtils.parseIsoDate(c, res.getString("sD"));
         final PTDate timestamp = parseJsonTime(c, c.getTime(), res.getString("sT"));
-        return new ResultHeader(network, SERVER_PRODUCT, serverVersion, null, timestamp.getTime(), null);
+        return new ResultHeader(network, SERVER_PRODUCT, serverVersion, null, timestamp.getTime());
     }
 
     private static final Pattern P_JSON_TIME = Pattern.compile("(\\d{2,8})?(\\d{2})(\\d{2})(\\d{2})");
@@ -1715,6 +1796,7 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
     }
 
     private Stop parseJsonStop(
+            final Date now,
             final JSONObject json, final JSONArray locList, final JSONArray crdSysList,
             final Calendar c, final Date baseDate,
             final boolean fixMissingTimes) throws JSONException {
@@ -1745,9 +1827,14 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
             }
         }
 
-        return new Stop(location, plannedArrivalTime, predictedArrivalTime, plannedArrivalPosition,
-                predictedArrivalPosition, arrivalCancelled, plannedDepartureTime, predictedDepartureTime,
-                plannedDeparturePosition, predictedDeparturePosition, departureCancelled);
+        return createStop(now,
+                location,
+                plannedArrivalTime, predictedArrivalTime,
+                plannedArrivalPosition, predictedArrivalPosition,
+                arrivalCancelled,
+                plannedDepartureTime, predictedDepartureTime,
+                plannedDeparturePosition, predictedDeparturePosition,
+                departureCancelled);
     }
 
     private List<Remark> parseRemList(final JSONArray remList) throws JSONException {
@@ -1988,7 +2075,8 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
         final Set<Product> products;
         final String name = loc.getString("name");
         if ("S".equals(type)) {
-            placeAndName = splitStationName(name);
+            final int pCls = loc.optInt("pCls", -1);
+            placeAndName = splitStationNameIntern(name, pCls);
             final int mMastLocX = loc.optInt("mMastLocX", -1);
             if (previousMetaLocsByIndex != null && mMastLocX != -1) {
                 // check if meta parent should be used instead
@@ -2015,7 +2103,6 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
             } else {
                 id = extId;
             }
-            final int pCls = loc.optInt("pCls", -1);
             products = pCls != -1 ? intToProducts(pCls) : null;
         } else if ("P".equals(type)) {
             locationType = LocationType.POI;
@@ -2212,7 +2299,111 @@ public abstract class AbstractHafasClientInterfaceProvider extends AbstractHafas
             // Otherwise the longer label is fine
             label = addName != null ? addName : shortName != null ? shortName : name;
         }
-        return new Line(id, operator, product, label, longName, lineStyle(operator, product, label, style));
+        return new Line(network, id, operator, product, label, longName, lineStyle(operator, product, label, style), null, null);
+    }
+
+    private static final int MAX_LOCATION_CACHE_SIZE = 500;
+    private Map<String, List<LineDestination>> lineInfosByLocationIdCache = new LinkedHashMap<>(
+            MAX_LOCATION_CACHE_SIZE + 10, 1,
+            true) { // makes it a least recently used cache
+        @Serial
+        private static final long serialVersionUID = 7747429455696465635L;
+
+        @Override
+        protected boolean removeEldestEntry(final Map.Entry<String, List<LineDestination>> eldest) {
+            return size() > MAX_LOCATION_CACHE_SIZE;
+        }
+    };
+
+    protected QueryDeparturesResult.Status jsonLocationLines(final Location location, final List<LineDestination> lineInfos) throws IOException {
+        final List<LineDestination> lineInfosFromCache = lineInfosByLocationIdCache.get(location.id);
+        if (lineInfosFromCache != null) {
+            lineInfos.addAll(lineInfosFromCache);
+            return QueryDeparturesResult.Status.OK;
+        }
+
+        final String request = wrapJsonApiRequest("LocDetails",
+                "{\"getAttributes\":true" //
+                        + ",\"getIcons\":true" //
+                        + ",\"getProducts\":true" //
+                        + ",\"locL\":[" + jsonLocation(location) + "]" //
+                        + "}", false);
+
+        final HttpUrl url = requestUrl(request);
+        final CharSequence page = httpClient.get(url, request, "application/json");
+
+        try {
+            final JSONObject head = new JSONObject(page.toString());
+            final String headErr = head.optString("err", null);
+            if (headErr != null && !"OK".equals(headErr)) {
+                if ("HAMM".equals(headErr) // ??? (sporadically found on OEBB)
+                        || "HAMM_LOAD".equals(headErr) // ??? (sporadically found on DSB)
+                ) {
+                    return QueryDeparturesResult.Status.SERVICE_DOWN;
+                }
+                final String headErrTxt = head.optString("errTxt");
+                throw new RuntimeException(headErr + " " + headErrTxt);
+            }
+
+            final JSONArray svcResList = head.getJSONArray("svcResL");
+            checkState(svcResList.length() == 2);
+            final ResultHeader header = parseServerInfo(svcResList.getJSONObject(0), head.getString("ver"));
+
+            final JSONObject svcRes = svcResList.optJSONObject(1);
+            checkState("LocDetails".equals(svcRes.getString("meth")));
+            final String err = svcRes.getString("err");
+            if (!"OK".equals(err)) {
+                final String errTxt = svcRes.optString("errTxt");
+                final String msg = "err=" + err + ", errTxt=\"" + errTxt + "\"";
+                log.debug("Hafas error: {}", msg);
+                final String plainErr = getPlainErr(err);
+                if ("LOCATION".equals(plainErr) && "HCI Service: location missing or invalid".equals(errTxt))
+                    return QueryDeparturesResult.Status.INVALID_STATION;
+                if ("FAIL".equals(plainErr))
+                    return QueryDeparturesResult.Status.SERVICE_DOWN;
+                if ("PROBLEMS".equals(plainErr) && "HCI Service: problems during service execution".equals(errTxt))
+                    return QueryDeparturesResult.Status.SERVICE_DOWN;
+                if ("CGI_READ_FAILED".equals(plainErr))
+                    return QueryDeparturesResult.Status.SERVICE_DOWN;
+                if ("CGI_NO_SERVER".equals(plainErr))
+                    return QueryDeparturesResult.Status.SERVICE_DOWN;
+                if ("H_UNKNOWN".equals(plainErr))
+                    return QueryDeparturesResult.Status.SERVICE_DOWN;
+                throw new RuntimeException(msg);
+            }
+            final JSONObject res = svcRes.getJSONObject("res");
+
+            final JSONObject common = res.getJSONObject("common");
+            final List<Style> styles = parseIcoList(common.getJSONArray("icoL"));
+            final List<Line> lines = parseProdList(common.optJSONArray("prodL"), null, styles);
+//            final JSONArray commonLocList = common.getJSONArray("locL");
+
+            final Set<Integer> prodRefs = new HashSet<>();
+            final JSONArray locList = res.optJSONArray("locL");
+            if (locList != null) {
+                for (int iLoc = 0; iLoc < locList.length(); iLoc++) {
+                    final JSONObject loc = locList.getJSONObject(iLoc);
+                    final JSONArray pRefList = loc.optJSONArray("pRefL");
+                    if (pRefList != null) {
+                        for (int iPRef = 0; iPRef < pRefList.length(); iPRef++) {
+                            final int pRef = pRefList.getInt(iPRef);
+                            prodRefs.add(pRef);
+                        }
+                    }
+                }
+            }
+            final Integer[] pRefs = prodRefs.toArray(new Integer[0]);
+            Arrays.sort(pRefs);
+            for (final Integer pRef : pRefs) {
+                final Line line = lines.get(pRef);
+                lineInfos.add(new LineDestination(line, null));
+            }
+
+            lineInfosByLocationIdCache.put(location.id, new ArrayList<>(lineInfos));
+            return QueryDeparturesResult.Status.OK;
+        } catch (final JSONException x) {
+            throw new ParserException("cannot parse json: '" + page + "' on " + url, x);
+        }
     }
 
     private static String getPlainErr(final String err) {

@@ -51,6 +51,7 @@ import org.slf4j.LoggerFactory;
 import de.schildbach.pte.exception.BlockedException;
 import de.schildbach.pte.exception.InternalErrorException;
 import de.schildbach.pte.exception.NotFoundException;
+import de.schildbach.pte.exception.RateLimitException;
 import de.schildbach.pte.exception.SessionExpiredException;
 import de.schildbach.pte.exception.UnexpectedRedirectException;
 
@@ -58,14 +59,17 @@ import de.schildbach.pte.provider.ApiProvider;
 import okhttp3.Call;
 import okhttp3.CertificatePinner;
 import okhttp3.CompressionInterceptor;
+import okhttp3.ConnectionPool;
 import okhttp3.ConnectionSpec;
 import okhttp3.Cookie;
 import okhttp3.Gzip;
+import okhttp3.Handshake;
 import okhttp3.Headers;
 import okhttp3.HttpUrl;
 import okhttp3.Interceptor;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
@@ -87,10 +91,13 @@ public final class HttpClient {
     public interface UserAgentFactory {
         String getUserAgent(ApiProvider.UserAgentType forType);
     }
+
     private static UserAgentFactory userAgentFactory;
+
     public static void setUserAgentFactory(final UserAgentFactory userAgentFactory) {
         HttpClient.userAgentFactory = userAgentFactory;
     }
+
     public static String getUserAgent(final ApiProvider.UserAgentType forType) {
         if (forType == ApiProvider.UserAgentType.NONE)
             return null;
@@ -110,9 +117,13 @@ public final class HttpClient {
     @Nullable
     private Proxy proxy = null;
     @Nullable
+    private RateLimiter rateLimiter;
+    @Nullable
     private ConnectionSpec connectionSpec = null;
     private boolean trustAllCertificates = false;
     private boolean useClientCertificate = false;
+    private boolean useHttp1_1 = false;
+    private boolean singleLongTermConnection = false;
     @Nullable
     private KeyManager[] clientCertificateKeyManagers = null;
 
@@ -121,10 +132,13 @@ public final class HttpClient {
     private String defaultReferer = null;
     private String defaultOrigin = null;
 
+    private static final Set<Integer> RESPONSE_CODES_RATE_LIMIT =
+            Stream.of(429)
+                    .collect(Collectors.toSet());
     private static final Set<Integer> RESPONSE_CODES_BLOCKED =
             Stream.of(HttpURLConnection.HTTP_BAD_REQUEST, HttpURLConnection.HTTP_UNAUTHORIZED,
                             HttpURLConnection.HTTP_FORBIDDEN, HttpURLConnection.HTTP_NOT_ACCEPTABLE,
-                            HttpURLConnection.HTTP_UNAVAILABLE, 429)
+                            HttpURLConnection.HTTP_UNAVAILABLE)
                     .collect(Collectors.toSet());
     private static final Set<Integer> RESPONSE_CODES_NOT_FOUND =
             Stream.of(HttpURLConnection.HTTP_NOT_FOUND)
@@ -142,8 +156,11 @@ public final class HttpClient {
     private static final Logger log = LoggerFactory.getLogger(HttpClient.class);
 
     private OkHttpClient okHttpClient;
+    private final EventCounter eventCounter;
 
-    public HttpClient() {
+
+    public HttpClient(final EventCounter.Factory eventCounterFactory) {
+        this.eventCounter = eventCounterFactory == null ? null : eventCounterFactory.newCounter();
         setHeader("Accept", SCRAPE_ACCEPT);
     }
 
@@ -165,6 +182,10 @@ public final class HttpClient {
 
     public void setProxy(@Nullable final Proxy proxy) {
         this.proxy = proxy;
+    }
+
+    public void setRateLimiter(@Nullable final RateLimiter rateLimiter) {
+        this.rateLimiter = rateLimiter;
     }
 
     public void setConnectionSpec(final ConnectionSpec connectionSpec) {
@@ -199,6 +220,14 @@ public final class HttpClient {
         this.certificatePinner = new CertificatePinner.Builder().add(host, hashes).build();
     }
 
+    public void setUseHttp1_1(final boolean useHttp1_1) {
+        this.useHttp1_1 = useHttp1_1;
+    }
+
+    public void setSingleLongTermConnection(final boolean singleLongTermConnection) {
+        this.singleLongTermConnection = singleLongTermConnection;
+    }
+
     public void setReferer(final String referer) {
         this.defaultReferer = referer;
     }
@@ -230,8 +259,25 @@ public final class HttpClient {
 
     private OkHttpClient getOkHttpClient() {
         if (okHttpClient == null) {
-            final HttpLoggingInterceptor loggingInterceptor = new HttpLoggingInterceptor(log::debug);
+            final HttpLoggingInterceptor loggingInterceptor = new HttpLoggingInterceptor(
+                    new HttpLoggingInterceptor.Logger() {
+                        @Override
+                        public void log(@Nonnull final String message) {
+                            log.debug(message);
+                        }
+                    });
             loggingInterceptor.setLevel(HttpLoggingInterceptor.Level.BASIC);
+
+            final Interceptor tlsHandshakeInterceptor = chain -> {
+                final Request request = chain.request();
+                final Response response = chain.proceed(request);
+                if (response != null) {
+                    final Handshake handshake = response.handshake();
+                    if (handshake != null)
+                        log.debug("TLS handshake {}", handshake);
+                }
+                return response;
+            };
 
             final Interceptor xmlEncodingInterceptor = !contentEncodingFromXmlPragma ? null : new Interceptor() {
                 private final Pattern P_XML_PRAGMA = Pattern.compile("<\\?xml.*?encoding=\"(.*?)\".*?\\?>");
@@ -310,6 +356,7 @@ public final class HttpClient {
                     .readTimeout(5, TimeUnit.SECONDS)
                     .callTimeout(10, TimeUnit.SECONDS)
                     .addNetworkInterceptor(loggingInterceptor)
+                    .addInterceptor(tlsHandshakeInterceptor)
                     .addInterceptor(retryInterceptor)
                     .addInterceptor(compressionInterceptor);
             if (xmlEncodingInterceptor != null)
@@ -326,7 +373,44 @@ public final class HttpClient {
                     builder.certificatePinner(certificatePinner);
             }
 
+            if (useHttp1_1)
+                builder.protocols(List.of(Protocol.HTTP_1_1));
+
+            if (singleLongTermConnection)
+                builder.connectionPool(new ConnectionPool(1, 5, TimeUnit.MINUTES));
+
+//            builder.eventListener(new EventListener() {
+//                @Override
+//                public void connectionAcquired(@NonNull final Call call, @NonNull final Connection connection) {
+//                    log.debug("connection acquired {}, {}", connection.socket(), connection.protocol());
+//                }
+//
+//                @Override
+//                public void connectionReleased(@NonNull final Call call, @NonNull final Connection connection) {
+//                    log.debug("connection released {}", connection.socket());
+//                }
+//
+//                @Override
+//                public void secureConnectStart(@NonNull final Call call) {
+//                    log.debug("secure connect start");
+//                }
+//            });
+
             okHttpClient = builder.build();
+
+            final List<ConnectionSpec> connectionSpecs = okHttpClient.connectionSpecs();
+            if (connectionSpecs == null) {
+                log.info("new okHttpClient: no connectionSpecs");
+            } else {
+                log.info("new okHttpClient: {} connectionSpecs", connectionSpecs.size());
+                for (final ConnectionSpec spec : connectionSpecs) {
+                    log.info("  {}", spec.toString());
+                }
+            }
+
+            final SSLSocketFactory sslSocketFactory = okHttpClient.sslSocketFactory();
+            log.debug("supported CipherSuites {}", String.join(", ", sslSocketFactory.getSupportedCipherSuites()));
+            log.debug("default CipherSuites {}", String.join(", ", sslSocketFactory.getDefaultCipherSuites()));
         }
         return okHttpClient;
     }
@@ -435,9 +519,16 @@ public final class HttpClient {
         requireNonNull(callback);
         requireNonNull(url);
 
+        final long now = System.currentTimeMillis();
+        if (eventCounter != null)
+            eventCounter.addEvent(now);
+
+        checkInternalRateLimit(now, url);
+
         final Request.Builder request = new Request.Builder();
         request.url(url);
         request.headers(Headers.of(headers));
+        request.header("Connection", "keep-alive");
         if (postRequest != null) {
             final MediaType m = requestContentType != null ? MediaType.parse(requestContentType) : null;
             request.post(RequestBody.create(m, postRequest));
@@ -487,6 +578,8 @@ public final class HttpClient {
                 }
 
                 callback.onSuccessful(bodyPeek, response.body());
+            } else if (RESPONSE_CODES_RATE_LIMIT.contains(responseCode)) {
+                throw new RateLimitException(false, url, bodyPeek);
             } else if (RESPONSE_CODES_BLOCKED.contains(responseCode)) {
                 throw new BlockedException(url, bodyPeek);
             } else if (RESPONSE_CODES_NOT_FOUND.contains(responseCode)) {
@@ -500,6 +593,11 @@ public final class HttpClient {
                 throw new IOException(message + ": " + url);
             }
         }
+    }
+
+    private void checkInternalRateLimit(final long nowMs, final HttpUrl url) throws RateLimitException {
+        if (rateLimiter != null)
+            rateLimiter.check(nowMs, url);
     }
 
     private static final Pattern P_REDIRECT_HTTP_EQUIV = Pattern.compile(
@@ -529,7 +627,10 @@ public final class HttpClient {
     public static boolean testExpired(final String content) {
         // check for expired session
         final Matcher mSessionExpired = P_EXPIRED.matcher(content);
-        return mSessionExpired.find();
+        if (mSessionExpired.find())
+            return true;
+
+        return false;
     }
 
     private static final Pattern P_INTERNAL_ERROR = Pattern.compile(
@@ -538,7 +639,10 @@ public final class HttpClient {
     public static boolean testInternalError(final String content) {
         // check for internal error
         final Matcher m = P_INTERNAL_ERROR.matcher(content);
-        return m.find();
+        if (m.find())
+            return true;
+
+        return false;
     }
 
     private void configureSSL(final OkHttpClient.Builder okHttpClientBuilder) {
@@ -568,4 +672,25 @@ public final class HttpClient {
             return new X509Certificate[0];
         }
     };
+
+    public static class UsageStatistics {
+        public long timeSpanMillis;
+        public int requests;
+
+        public List<RateLimiter.Statistics> rateLimits;
+    }
+
+    public UsageStatistics getUsageStatistics(final long nowMs) {
+        final UsageStatistics stats = new UsageStatistics();
+        if (eventCounter != null) {
+            eventCounter.update(nowMs);
+            stats.timeSpanMillis = eventCounter.getTimeSpanMillis();
+            stats.requests = eventCounter.getCurrentTotalCount();
+        }
+        if (rateLimiter != null) {
+            stats.rateLimits = new ArrayList<>();
+            rateLimiter.getStatistics(nowMs, stats.rateLimits);
+        }
+        return stats;
+    }
 }

@@ -18,6 +18,7 @@
 package de.schildbach.pte.provider.hafas.austria;
 
 import de.schildbach.pte.NetworkId;
+import de.schildbach.pte.dto.Product;
 import de.schildbach.pte.dto.Style;
 
 import okhttp3.HttpUrl;
@@ -27,8 +28,8 @@ import okhttp3.HttpUrl;
  */
 public class VorProvider extends VaoProvider {
     private static final HttpUrl API_BASE = HttpUrl.parse("https://anachb.vor.at/hamm/");
-    private static final String DEFAULT_API_CLIENT = "{\"id\":\"VAO\",\"type\":\"WEB\",\"name\":\"webapp\",\"l\":\"vs_anachb\"}";
-    private static final String WEBAPP_CONFIG_URL = "https://anachb.vor.at/webapp/config/webapp.config.json";
+    private static final String DEFAULT_API_CLIENT = "{\"id\":\"HAFAS\",\"type\":\"WEB\",\"name\":\"Routenplaner VOR AnachB\",\"l\":\"vs_anachb\"}";
+    private static final String WEBAPP_CONFIG_URL = "https://anachb.vor.at/webcomponent/config/webapp.config.json\n";
 
     public VorProvider() {
         this(DEFAULT_API_CLIENT, WEBAPP_CONFIG_URL);
@@ -42,7 +43,17 @@ public class VorProvider extends VaoProvider {
         super(NetworkId.VOR, API_BASE, apiClient, apiAuthorization);
     }
 
+    private static final Style.Shape VOR_SHAPE = Style.Shape.ROUNDED;
+
     static {
+        STYLES.put(Character.toString(Product.HIGH_SPEED_TRAIN.code), new Style(VOR_SHAPE, Style.rgb(0, 0, 0), Style.WHITE));
+        STYLES.put(Character.toString(Product.REGIONAL_TRAIN.code), new Style(VOR_SHAPE, Style.rgb(0, 0, 0), Style.WHITE));
+        STYLES.put(Character.toString(Product.SUBURBAN_TRAIN.code), new Style(VOR_SHAPE, Style.rgb(0, 151, 212), Style.WHITE));
+        STYLES.put(Character.toString(Product.SUBWAY.code), new Style(Style.Shape.RECT, Style.rgb(14, 113, 180), Style.WHITE));
+        STYLES.put(Character.toString(Product.TRAM.code), new Style(VOR_SHAPE, Style.rgb(226, 0, 26), Style.WHITE));
+        STYLES.put(Character.toString(Product.BUS.code), new Style(VOR_SHAPE, Style.rgb(0, 109, 43), Style.WHITE));
+        STYLES.put(Character.toString(Product.ON_DEMAND.code), new Style(VOR_SHAPE, Style.rgb(150, 191, 13), Style.BLACK));
+
         // Wien
         STYLES.put("SS1", new Style(Style.Shape.ROUNDED, Style.parseColor("#1e5cb3"), Style.WHITE));
         STYLES.put("SS2", new Style(Style.Shape.ROUNDED, Style.parseColor("#59c594"), Style.WHITE));

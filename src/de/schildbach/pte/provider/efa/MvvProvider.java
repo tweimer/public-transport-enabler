@@ -32,6 +32,7 @@ import de.schildbach.pte.dto.Product;
 import de.schildbach.pte.dto.Style;
 import de.schildbach.pte.dto.Style.Shape;
 
+import de.schildbach.pte.exception.ParserException;
 import okhttp3.HttpUrl;
 
 /**
@@ -45,7 +46,7 @@ public class MvvProvider extends AbstractEfaProvider {
     }
 
     public MvvProvider(final HttpUrl apiBase) {
-        super(NetworkId.MVV, apiBase);
+        super(NetworkId.MVV, false, apiBase);
         setIncludeRegionId(false);
         setRequestUrlEncoding(StandardCharsets.UTF_8);
         setStyles(STYLES);
@@ -53,25 +54,27 @@ public class MvvProvider extends AbstractEfaProvider {
     }
 
     @Override
-    protected Line parseLine(final @Nullable String id, final @Nullable String network, final @Nullable String mot,
+    protected Line parseLine(
+            final @Nullable String id, final @Nullable String network, final @Nullable String mot,
             final @Nullable String symbol, final @Nullable String name, final @Nullable String longName,
-            final @Nullable String trainType, final @Nullable String trainNum, final @Nullable String trainName) {
+            final @Nullable String trainType, final @Nullable String trainNum, final @Nullable String trainName
+    ) throws ParserException {
         if ("0".equals(mot)) {
             if ("Mittelrheinbahn (trans regio)".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "MiRhBa");
+                return newLine(id, network, Product.REGIONAL_TRAIN, "MiRhBa");
             if ("Süd-Thüringen-Bahn".equals(longName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "STB");
+                return newLine(id, network, Product.REGIONAL_TRAIN, "STB");
             if ("agilis".equals(longName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "agilis");
+                return newLine(id, network, Product.REGIONAL_TRAIN, "agilis");
             if ("SBB".equals(trainName))
-                return new Line(id, network, Product.REGIONAL_TRAIN, "SBB");
+                return newLine(id, network, Product.REGIONAL_TRAIN, "SBB");
             if ("A".equals(trainNum))
-                return new Line(id, network, Product.SUBURBAN_TRAIN, "A");
+                return newLine(id, network, Product.SUBURBAN_TRAIN, "A");
             if ("DB AG".equals(trainName))
-                return new Line(id, network, null, symbol);
+                return newLine(id, network, null, symbol);
         } else if ("1".equals(mot)) {
             if ("S".equals(symbol) && "Pendelverkehr".equals(name))
-                return new Line(id, network, Product.SUBURBAN_TRAIN, "S⇆");
+                return newLine(id, network, Product.SUBURBAN_TRAIN, "S⇆");
         }
 
         return super.parseLine(id, network, mot, symbol, name, longName, trainType, trainNum, trainName);

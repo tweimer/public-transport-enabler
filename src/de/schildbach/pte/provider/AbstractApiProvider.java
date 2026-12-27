@@ -22,26 +22,45 @@ import org.slf4j.LoggerFactory;
 
 import java.net.Proxy;
 
+import de.schildbach.pte.Standard;
+import de.schildbach.pte.util.EventCounter;
 import de.schildbach.pte.util.HttpClient;
+import de.schildbach.pte.util.RateLimiter;
 
 public abstract class AbstractApiProvider implements ApiProvider {
     protected final Logger log;
 
-    protected final HttpClient httpClient = new HttpClient();
+    protected final HttpClient httpClient;
     protected String userInterfaceLanguage;
     protected boolean messagesAsSimpleHtml;
 
     protected AbstractApiProvider() {
-         this.log = LoggerFactory.getLogger(this.getClass());
-         setUserAgent(HttpClient.getUserAgent(getUserAgentType()));
+        this.log = LoggerFactory.getLogger(this.getClass());
+        final EventCounter.Factory eventCounterFactory = Standard.getNetworkEventCounterFactory();
+        httpClient = new HttpClient(eventCounterFactory);
+        httpClient.setRateLimiter(createRateLimiter(eventCounterFactory));
+        setUserAgent(HttpClient.getUserAgent(getUserAgentType()));
     }
 
     public Logger getLog() {
         return log;
     }
 
+    @Override
     public HttpClient getHttpClient() {
         return httpClient;
+    }
+
+    @Override
+    public HttpClient.UsageStatistics getUsageStatistics(final long nowMs) {
+        return httpClient.getUsageStatistics(nowMs);
+    }
+
+    protected RateLimiter createRateLimiter(final EventCounter.Factory eventCounterFactory) {
+        return RateLimiter.multi(
+            RateLimiter.delaying(1000, 5, 100, eventCounterFactory), // burst max 5 per seconds
+            RateLimiter.failing(60000, 50, 1000, eventCounterFactory) // single rush of 50 per one minute
+        );
     }
 
     public String setUserInterfaceLanguage(@javax.annotation.Nullable final String userInterfaceLanguage) {

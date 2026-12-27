@@ -21,6 +21,8 @@ import java.util.Set;
 
 import de.schildbach.pte.NetworkId;
 import de.schildbach.pte.dto.Product;
+import de.schildbach.pte.util.EventCounter;
+import de.schildbach.pte.util.RateLimiter;
 import okhttp3.HttpUrl;
 
 /**
@@ -53,6 +55,15 @@ public class TransitousProvider extends AbstractMotisProvider {
     }
 
     @Override
+    protected RateLimiter createRateLimiter(final EventCounter.Factory eventCounterFactory) {
+        return RateLimiter.multi(
+                RateLimiter.delaying(1000, 5, 100, eventCounterFactory), // burst max 5 per seconds
+                RateLimiter.failing(60000, 50, 1000, eventCounterFactory), // single rush of 50 per one minute
+                RateLimiter.failing(900000, 200, 10000, eventCounterFactory) // continuos stream of 100 per 15 minutes
+        );
+    }
+
+    @Override
     public Set<Product> defaultProducts() {
         return Product.ALL_INCLUDING_HIGHSPEED;
     }
@@ -65,6 +76,10 @@ public class TransitousProvider extends AbstractMotisProvider {
 
     @Override
     protected String[] splitStationName(final String motisPlaceName) {
-        return parseSpaceDelimitedPlaceAndStation(motisPlaceName, SPECIAL_PLACES);
+        // parsing like in Germany worked for Germany but failed in England or France
+        // over there, they do not show the place names, so stay with just the stop name
+        return new String[] { null, motisPlaceName };
+
+        // return parseSpaceDelimitedPlaceAndStation(motisPlaceName, SPECIAL_PLACES);
     }
 }

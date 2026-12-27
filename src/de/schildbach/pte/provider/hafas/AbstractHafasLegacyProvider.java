@@ -483,6 +483,7 @@ public abstract class AbstractHafasLegacyProvider extends AbstractHafasProvider 
             addCustomReplaces(reader);
 
             try {
+                final Date now = new Date();
                 final XmlPullParserFactory factory = XmlPullParserFactory
                         .newInstance(System.getProperty(XmlPullParserFactory.PROPERTY_NAME), null);
                 final XmlPullParser pp = factory.newPullParser();
@@ -651,12 +652,12 @@ public abstract class AbstractHafasLegacyProvider extends AbstractHafasProvider 
                             message = null;
                         }
 
-                        final Departure departure = new Departure(
+                    final Departure departure = createDeparture(now,
                                 false,
                                 PTDate.fromCalendar(plannedTime),
                                 predictedTime != null ? PTDate.fromCalendar(predictedTime) : null,
-                                line,
                                 position, null,
+                                line,
                                 destination,
                                 cancelled,
                                 capacity,
@@ -835,6 +836,7 @@ public abstract class AbstractHafasLegacyProvider extends AbstractHafasProvider 
         final AtomicReference<QueryTripsResult> result = new AtomicReference<>();
         httpClient.getInputStream((bodyPeek, body) -> {
             try {
+                final Date now = new Date();
                 final XmlPullParserFactory factory = XmlPullParserFactory
                         .newInstance(System.getProperty(XmlPullParserFactory.PROPERTY_NAME), null);
                 final XmlPullParser pp = factory.newPullParser();
@@ -842,7 +844,7 @@ public abstract class AbstractHafasLegacyProvider extends AbstractHafasProvider 
 
                 XmlPullUtil.require(pp, "ResC");
                 final String product = XmlPullUtil.attr(pp, "prod").split(" ")[0];
-                final ResultHeader header = new ResultHeader(network, SERVER_PRODUCT, product, null, 0, null);
+                final ResultHeader header = new ResultHeader(network, SERVER_PRODUCT, product, null, 0);
                 XmlPullUtil.enter(pp, "ResC");
 
                 if (XmlPullUtil.test(pp, "Err")) {
@@ -1119,7 +1121,7 @@ public abstract class AbstractHafasLegacyProvider extends AbstractHafasProvider 
                                             XmlPullUtil.skipExit(pp, "Dep");
                                         }
 
-                                        intermediateStops.add(new Stop(location, stopArrivalTime,
+                                        intermediateStops.add(createStop(location, stopArrivalTime,
                                                 stopArrivalPosition, stopDepartureTime, stopDeparturePosition));
                                     }
                                     XmlPullUtil.skipExit(pp, "BasicStop");
@@ -1187,10 +1189,10 @@ public abstract class AbstractHafasLegacyProvider extends AbstractHafasProvider 
                         XmlPullUtil.skipExit(pp, "ConSection");
 
                         if (line != null) {
-                            final Stop departure = new Stop(sectionDepartureLocation, true, departureTime, null,
-                                    departurePos, null);
-                            final Stop arrival = new Stop(sectionArrivalLocation, false, arrivalTime, null,
-                                    arrivalPos, null);
+                            final Stop departure = createStop(now, sectionDepartureLocation, true, departureTime, null,
+                                    departurePos, null, false);
+                            final Stop arrival = createStop(now, sectionArrivalLocation, false, arrivalTime, null,
+                                    arrivalPos, null, false);
 
                             final Trip.Public leg = new Trip.Public(line, destination, departure, arrival, intermediateStops, null);
                             if (path != null && path.size() > (intermediateStops == null ? 0 : intermediateStops.size()) + 2)
@@ -1215,7 +1217,7 @@ public abstract class AbstractHafasLegacyProvider extends AbstractHafasProvider 
                     XmlPullUtil.skipExit(pp, "Connection");
 
                     trips.add(new Trip(
-                            new Date(),
+                            now,
                             id, null, departureLocation, arrivalLocation, legs, null, capacity, numTransfers));
                 }
 
@@ -1477,6 +1479,7 @@ public abstract class AbstractHafasLegacyProvider extends AbstractHafasProvider 
         final AtomicReference<QueryTripsResult> result = new AtomicReference<>();
 
         httpClient.getInputStream((HttpClient.Callback) (bodyPeek, body) -> {
+            final Date now = new Date();
             final CustomBufferedInputStream bis = new CustomBufferedInputStream(
                     new GZIPInputStream(body.byteStream()));
 
@@ -1488,8 +1491,7 @@ public abstract class AbstractHafasLegacyProvider extends AbstractHafasProvider 
             final int version = is.readShortReverse();
             if (version != 6 && version != 5)
                 throw new IllegalStateException("unknown version: " + version + ", first chars: " + bodyPeek);
-            final ResultHeader header = new ResultHeader(network, SERVER_PRODUCT, Integer.toString(version), null,
-                    0, null);
+            final ResultHeader header = new ResultHeader(network, SERVER_PRODUCT, Integer.toString(version), null, 0);
 
             // quick seek for pointers
             is.reset();
@@ -1864,7 +1866,7 @@ public abstract class AbstractHafasLegacyProvider extends AbstractHafasProvider 
                                 final boolean validPredictedDate = !dominantPlanStopTime
                                         || (plannedStopArrivalDate != null && plannedStopDepartureDate != null);
 
-                                final Stop stop = new Stop(stopLocation, plannedStopArrivalDate,
+                                final Stop stop = createStop(now, stopLocation, plannedStopArrivalDate,
                                         validPredictedDate ? predictedStopArrivalDate : null,
                                         plannedStopArrivalPosition, predictedStopArrivalPosition,
                                         stopArrivalCancelled, plannedStopDepartureDate,
@@ -1928,11 +1930,11 @@ public abstract class AbstractHafasLegacyProvider extends AbstractHafasProvider 
                                 destination = null;
                             }
 
-                            final Stop departure = new Stop(departureLocation, true,
+                            final Stop departure = createStop(now, departureLocation, true,
                                     timestampFromMillis(plannedDepartureTime),
                                     timestampFromMillis(predictedDepartureTime),
                                     plannedDeparturePosition, predictedDeparturePosition, departureCancelled);
-                            final Stop arrival = new Stop(arrivalLocation, false,
+                            final Stop arrival = createStop(now, arrivalLocation, false,
                                     timestampFromMillis(plannedArrivalTime),
                                     timestampFromMillis(predictedArrivalTime),
                                     plannedArrivalPosition, predictedArrivalPosition, arrivalCancelled);
@@ -1946,7 +1948,7 @@ public abstract class AbstractHafasLegacyProvider extends AbstractHafasProvider 
                     }
 
                     final Trip trip = new Trip(
-                            new Date(),
+                            now,
                             connectionId, null, resDeparture, resArrival, legs, null, null,
                             numChanges);
 
@@ -3017,14 +3019,20 @@ public abstract class AbstractHafasLegacyProvider extends AbstractHafasProvider 
         return newLine(null, product, normalizedName, comment, attrs);
     }
 
-    protected Line newLine(final String network, final Product product, final String normalizedName,
+    protected Line newLine(final String operator, final Product product, final String normalizedName,
             final String comment, final Line.Attr... attrs) {
         if (attrs.length == 0) {
-            return new Line(null, network, product, normalizedName, lineStyle(network, product, normalizedName),
-                    comment);
+            return new Line(
+                    network, null,
+                    operator, product, normalizedName, null,
+                    lineStyle(operator, product, normalizedName, null),
+                    null, comment);
         } else {
             final Set<Line.Attr> attrSet = new HashSet<>(Arrays.asList(attrs));
-            return new Line(null, network, product, normalizedName, lineStyle(network, product, normalizedName),
+            return new Line(
+                    network, null,
+                    operator, product, normalizedName, null,
+                    lineStyle(operator, product, normalizedName, null),
                     attrSet, comment);
         }
     }

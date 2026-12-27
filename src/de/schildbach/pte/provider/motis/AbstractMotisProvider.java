@@ -18,7 +18,7 @@
 package de.schildbach.pte.provider.motis;
 
 import de.schildbach.pte.NetworkId;
-import de.schildbach.pte.dto.Departure;
+import de.schildbach.pte.Standard;
 import de.schildbach.pte.dto.Destination;
 import de.schildbach.pte.dto.JourneyRef;
 import de.schildbach.pte.dto.Line;
@@ -95,6 +95,7 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
     protected static final Set<Capability> CAPABILITIES = new HashSet<>();
 
     private static final Pattern STOP_CLEANUP_PATTERN = Pattern.compile("(^\\s*[\\-_,]?\\s*)|(\\s*[\\-_,]?\\s*$)");
+    private static final String SERVER_PRODUCT = "MOTIS";
 
     static {
         SUPPORTED_NEARBY_LOCATIONS = new HashMap<>();
@@ -300,27 +301,58 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
             return new PTDate(millis, timeZone);
         }
     }
+
+    private static boolean isPrefixOf(final String prefix, final String other) {
+        if (prefix == null)
+            return false;
+
+        final int prefixLength = prefix.length();
+        if (prefixLength == 0)
+            return false;
+
+        final int otherLength = other.length();
+        if (prefixLength > otherLength)
+            return false;
+
+        if (prefixLength == otherLength)
+            return prefix.equals(other);
+
+        if (!other.startsWith(prefix))
+            return false;
+
+        return other.charAt(prefixLength) == ' ';
+    }
     
-    protected static Line parseMotisLine(final JSONObject data) throws JSONException {
+    protected Line parseMotisLine(final JSONObject data) throws JSONException {
+        final String routeShortName = data.getString("routeShortName");
+        final String tripShortName = data.getString("tripShortName");
+        final String displayName = data.getString("displayName");
+        final String label =
+                isPrefixOf(routeShortName, displayName) ? routeShortName
+                : isPrefixOf(tripShortName, displayName) ? tripShortName
+                : displayName;
+        final String name = displayName;
         return new Line(
+                network,
                 data.getString("routeId"),
                 data.getString("agencyName"),
                 MOTIS_MODE_MAP.get(data.getString("mode")),
-                data.getString("routeShortName"),
-                data.getString("displayName"),
+                label,
+                name,
                 data.has("routeColor") && data.has("routeTextColor") ?
                         new Style(
                                 Style.parseColor("#" + data.getString("routeColor")),
                                 Style.parseColor("#" + data.getString("routeTextColor"))
-                        ) : null);
+                        ) : null,
+                null, null);
     }
 
-    protected Stop parseMotisStop(final JSONObject data, final boolean realtime) throws JSONException {
+    protected Stop parseMotisStop(final Date now, final JSONObject data, final boolean realtime) throws JSONException {
         final Location location = parseMotisPlace(data);
         final TimeZone timeZone = getMotisTimeZone(data);
         final Function<String, PTDate> getDate = s -> parseMotisDateTime(s, timeZone);
 
-        return new Stop(
+        return createStop(now,
                 location,
                 data.has("scheduledArrival") ? getDate.apply(data.getString("scheduledArrival")) : null,
                 realtime && data.has("arrival") ? getDate.apply(data.getString("arrival")) : null,
@@ -335,6 +367,12 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
         );
     }
 
+    protected String[] splitStationNameIntern(final String motisPlaceName) {
+        if (Standard.doNotSplitStationNames)
+            return new String[] { null, motisPlaceName };
+        return splitStationName(motisPlaceName);
+    }
+
     protected String[] splitStationName(final String motisPlaceName) {
         return new String[] { null, motisPlaceName };
     }
@@ -342,7 +380,7 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
     protected Location parseMotisPlace(final JSONObject place) throws JSONException {
         final String motisStopId = place.optString("stopId", null);
         final String stopId = motisStopId == null || motisStopId.isEmpty() ? null : motisStopId;
-        final String[] placeAndName = splitStationName(place.getString("name"));
+        final String[] placeAndName = splitStationNameIntern(place.getString("name"));
         return new Location(
                 LocationType.STATION,
                 stopId,
@@ -436,6 +474,7 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
     }
 
     protected Trip parseMotisItinerary(
+            final Date now,
             final JSONObject data,
             final TripRef ref) throws JSONException, InvalidDataException {
         // TODO: Add support for fares
@@ -446,8 +485,8 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
         for (int i = 0; i < motisLegs.length(); i++) {
             final JSONObject motisLeg = motisLegs.getJSONObject(i);
 
-            final Stop depStop = parseMotisStop(motisLeg.getJSONObject("from"), motisLeg.getBoolean("realTime"));
-            final Stop arrStop = parseMotisStop(motisLeg.getJSONObject("to"), motisLeg.getBoolean("realTime"));
+            final Stop depStop = parseMotisStop(now, motisLeg.getJSONObject("from"), motisLeg.getBoolean("realTime"));
+            final Stop arrStop = parseMotisStop(now, motisLeg.getJSONObject("to"), motisLeg.getBoolean("realTime"));
             final JSONObject legGeometry = motisLeg.getJSONObject("legGeometry");
             final List<Point> polyline = PolylineFormat.decode(
                     legGeometry.getString("points"),
@@ -472,14 +511,14 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
                 final JSONArray motisIntermediateStopsJson = motisLeg.getJSONArray("intermediateStops");
                 final List<Stop> intermediateStops = new ArrayList<>(motisIntermediateStopsJson.length());
                 for (int isi = 0; isi < motisIntermediateStopsJson.length(); isi++) {
-                    intermediateStops.add(parseMotisStop(motisIntermediateStopsJson.getJSONObject(isi), realtime));
+                    intermediateStops.add(parseMotisStop(now, motisIntermediateStopsJson.getJSONObject(isi), realtime));
                 }
 
                 legs.add(new Trip.Public(
                         line,
                         new Destination(null, parseMotisPlace(motisLeg.getJSONObject("tripTo"))),
-                        parseMotisStop(motisLeg.getJSONObject("from"), realtime),
-                        parseMotisStop(motisLeg.getJSONObject("to"), realtime),
+                        parseMotisStop(now, motisLeg.getJSONObject("from"), realtime),
+                        parseMotisStop(now, motisLeg.getJSONObject("to"), realtime),
                         intermediateStops,
                         null,
                         new MotisJourneyRef(tripId)));
@@ -502,10 +541,10 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
                 data.getInt("transfers"));
     }
 
-    protected Stream<Trip> parseMotisItineraries(final JSONArray data, final TripRef ref) {
+    protected Stream<Trip> parseMotisItineraries(final Date now, final JSONArray data, final TripRef ref) {
         return IntStream.range(0, data.length()).mapToObj(i -> {
             try {
-                return parseMotisItinerary(data.getJSONObject(i), ref);
+                return parseMotisItinerary(now, data.getJSONObject(i), ref);
             } catch (final JSONException | InvalidDataException e) {
                 throw new RuntimeException(e);
             }
@@ -545,7 +584,7 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
         }
 
         final List<Location> locations = new ArrayList<>();
-        final ResultHeader header = new ResultHeader(network, "MOTIS");
+        final ResultHeader header = new ResultHeader(network, SERVER_PRODUCT);
         for (final HttpUrl endpoint : endpoints) {
             final CharSequence apiResult = httpClient.get(endpoint);
             try {
@@ -565,13 +604,15 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
 
     @Override
     public QueryDeparturesResult queryStationBoard(
-            final String stationId,
+            final Location station,
             @Nullable final Date time,
             final boolean arrivals,
             final int maxDepartures,
             final EquivalentStationsMode equivsMode,
-            @Nullable final Set<Product> products) throws IOException {
+            @Nullable final Set<Product> products,
+            final boolean includeLinesAtStation) throws IOException {
         assertStationBoardMode(arrivals);
+        final String stationId = station.id;
         final HttpUrl.Builder endpointBuilder = apiBase.newBuilder()
                 .addPathSegment("api")
                 .addPathSegment("v5")
@@ -597,17 +638,18 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
 
         final HttpUrl endpoint = endpointBuilder.build();
 
-        final QueryDeparturesResult result = new QueryDeparturesResult(new ResultHeader(network, "MOTIS"));
+        final QueryDeparturesResult result = new QueryDeparturesResult(new ResultHeader(network, SERVER_PRODUCT));
         final Map<String, StationDepartures> stationMap = new HashMap<>();
         final Set<String> encounteredLines = new HashSet<>();
 
         try {
             final CharSequence apiResult = httpClient.get(endpoint);
             try {
+                final Date now = new Date();
                 final JSONObject data = new JSONObject(apiResult.toString());
 
                 if (data.has("error")) {
-                    return new QueryDeparturesResult(new ResultHeader(network, "MOTIS"), QueryDeparturesResult.Status.INVALID_STATION);
+                    return new QueryDeparturesResult(new ResultHeader(network, SERVER_PRODUCT), QueryDeparturesResult.Status.INVALID_STATION);
                 }
 
                 final String tripX;
@@ -649,18 +691,20 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
                     final Destination destination = new Destination(null, parseMotisPlace(stopTime.getJSONObject(tripX)));
 
                     final TimeZone timeZone = getMotisTimeZone(place);
-                    sd.departures.add(new Departure(
+                    sd.departures.add(createDeparture(
+                            now,
                             arrivals,
                             parseMotisDateTime(place.getString(scheduledX), timeZone),
                             parseMotisDateTime(place.getString(estimatedX), timeZone),
-                            line,
                             place.has("scheduledTrack") ? new Position(place.getString("scheduledTrack")) : null,
                             place.has("track") ? new Position(place.getString("track")) : null,
+                            line,
                             destination,
                             stopTime.has("cancelled") && stopTime.getBoolean("cancelled"),
                             null,
                             null,
                             new MotisJourneyRef(tripId)));
+                    // TODO: this adds lines encountered within the station board itself. Not what this is meant for.
                     if (!encounteredLines.contains(line.id)) {
                         assert sd.lines != null;
                         sd.lines.add(new LineDestination(line, destination));
@@ -671,7 +715,7 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
                 throw new ParserException("cannot parse json: '" + apiResult + "' on " + endpoint, x);
             }
         } catch (final NotFoundException x) {
-            return new QueryDeparturesResult(new ResultHeader(network, "MOTIS"), QueryDeparturesResult.Status.INVALID_STATION);
+            return new QueryDeparturesResult(new ResultHeader(network, SERVER_PRODUCT), QueryDeparturesResult.Status.INVALID_STATION);
         }
 
         return result;
@@ -705,7 +749,7 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
         try {
             final Stream<Location> locations = parseMotisLocations(apiResult.toString());
             return new SuggestLocationsResult(
-                    new ResultHeader(network, "MOTIS"),
+                    new ResultHeader(network, SERVER_PRODUCT),
                     locations
                             .filter(l -> types == null || types.contains(l.type))
                             .map(SuggestedLocation::new)
@@ -747,12 +791,12 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
         } else if (from.coord != null) {
             endpointBuilder.addQueryParameter("fromPlace", String.format(Locale.US, "%f,%f", from.coord.getLatAsDouble(), from.coord.getLonAsDouble()));
         } else {
-            throw new IllegalArgumentException("from needs to be stop or have coordinates: " + to);
+            return new QueryTripsResult(new ResultHeader(network, SERVER_PRODUCT), QueryTripsResult.Status.UNKNOWN_FROM);
         }
 
         if (via != null) {
             if (via.type != LocationType.STATION) {
-                throw new IllegalArgumentException("via only a stop: " + via);
+                return new QueryTripsResult(new ResultHeader(network, SERVER_PRODUCT), QueryTripsResult.Status.UNKNOWN_VIA);
             }
             endpointBuilder.addQueryParameter("via", via.id);
         }
@@ -762,7 +806,7 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
         } else if (to.coord != null) {
             endpointBuilder.addQueryParameter("toPlace", String.format(Locale.US, "%f,%f", to.coord.getLatAsDouble(), to.coord.getLonAsDouble()));
         } else {
-            throw new IllegalArgumentException("to needs to be stop or have coordinates: " + to);
+            return new QueryTripsResult(new ResultHeader(network, SERVER_PRODUCT), QueryTripsResult.Status.UNKNOWN_TO);
         }
 
         endpointBuilder.addQueryParameter("time", DateTimeFormatter.ISO_DATE_TIME.format(date.toInstant().atZone(ZoneId.of("UTC"))));
@@ -810,7 +854,7 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
         }
         final String pageCursor = later ? ((MotisTripRef) context).nextPageCursor : ((MotisTripRef) context).previousPageCursor;
         if (pageCursor == null) {
-            return new QueryTripsResult(new ResultHeader(network, "MOTIS"), QueryTripsResult.Status.NO_TRIPS);
+            return new QueryTripsResult(new ResultHeader(network, SERVER_PRODUCT), QueryTripsResult.Status.NO_TRIPS);
         }
 
         final HttpUrl.Builder b = ((MotisTripRef) context).getEndpoint().newBuilder();
@@ -835,41 +879,50 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
         // if (!loadPath) {
         //     b.setQueryParameter("detailedTransfers", "false");
         // }
-        final CharSequence apiResult = httpClient.get(b.build(), 30);
-
         try {
-            final JSONObject data = new JSONObject(apiResult.toString());
-            final JSONArray itineraries = data.getJSONArray("itineraries");
-            final JSONArray direct = data.getJSONArray("direct");
-            final List<Trip> trips = new ArrayList<>(itineraries.length() + direct.length());
+            final CharSequence apiResult = httpClient.get(b.build(), 30);
 
             try {
-                parseMotisItineraries(itineraries, new MotisTripRef(network, endpoint, from, via, to, null, null)).forEach(trips::add);
-                parseMotisItineraries(direct, new MotisTripRef(network, endpoint, from, via, to, null, null)).forEach(trips::add);
-            } catch (final RuntimeException e) {
-                if (e.getCause() instanceof JSONException) {
-                    throw (JSONException) e.getCause();
+                final Date now = new Date();
+                final JSONObject data = new JSONObject(apiResult.toString());
+                final JSONArray itineraries = data.getJSONArray("itineraries");
+                final JSONArray direct = data.getJSONArray("direct");
+                final List<Trip> trips = new ArrayList<>(itineraries.length() + direct.length());
+
+                try {
+                    parseMotisItineraries(now, itineraries,
+                            new MotisTripRef(network, endpoint, from, via, to, null, null))
+                            .forEach(trips::add);
+                    parseMotisItineraries(now, direct,
+                            new MotisTripRef(network, endpoint, from, via, to, null, null))
+                            .forEach(trips::add);
+                } catch (final RuntimeException e) {
+                    if (e.getCause() instanceof JSONException) {
+                        throw (JSONException) e.getCause();
+                    }
+                    throw e;
                 }
-                throw e;
-            }
 
-            if (trips.isEmpty()) {
+                if (trips.isEmpty()) {
+                    return new QueryTripsResult(
+                            new ResultHeader(network, SERVER_PRODUCT),
+                            QueryTripsResult.Status.NO_TRIPS);
+                }
+
                 return new QueryTripsResult(
-                        new ResultHeader(network, "MOTIS"),
-                        QueryTripsResult.Status.NO_TRIPS);
+                        new ResultHeader(network, SERVER_PRODUCT),
+                        endpoint.toString(),
+                        from,
+                        via,
+                        to,
+                        new MotisTripRef(network, endpoint, from, via, to, data.optString("nextPageCursor", null), data.optString("previousPageCursor", null)),
+                        trips
+                );
+            } catch (final JSONException x) {
+                throw new ParserException("cannot parse json: '" + apiResult + "' on " + endpoint, x);
             }
-
-            return new QueryTripsResult(
-                    new ResultHeader(network, "MOTIS"),
-                    endpoint.toString(),
-                    from,
-                    via,
-                    to,
-                    new MotisTripRef(network, endpoint, from, via, to, data.optString("nextPageCursor", null), data.optString("previousPageCursor", null)),
-                    trips
-            );
-        } catch (final JSONException x) {
-            throw new ParserException("cannot parse json: '" + apiResult + "' on " + endpoint, x);
+        } catch (final NotFoundException x) {
+            return new QueryTripsResult(new ResultHeader(network, SERVER_PRODUCT), QueryTripsResult.Status.UNKNOWN_LOCATION);
         }
     }
 
@@ -890,12 +943,13 @@ public class AbstractMotisProvider extends AbstractNetworkProvider {
         final CharSequence apiResult = httpClient.get(endpoint);
 
         try {
+            final Date now = new Date();
             final JSONObject data = new JSONObject(apiResult.toString());
             
-            final Trip trip = parseMotisItinerary(data, null);
+            final Trip trip = parseMotisItinerary(now, data, null);
 
             return new QueryJourneyResult(
-                    new ResultHeader(network, "MOTIS"),
+                    new ResultHeader(network, SERVER_PRODUCT),
                     endpoint.toString(),
                     journeyRef,
                     (Trip.Public) trip.legs.get(0)

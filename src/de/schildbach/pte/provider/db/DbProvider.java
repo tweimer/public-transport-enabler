@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.StringJoiner;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -269,18 +270,20 @@ public abstract class DbProvider extends AbstractNetworkProvider {
         PRODUCT_STYLES.put(Product.FERRY, new Style(DB_DEFAULT_STYLE_SHAPE, Style.rgb(48,159,209), Style.BLACK));
     }
 
-    public static Style deutscheBahnLineStyle(
-            @Nullable final String network,
+    @Override
+    public Style lineStyle(
+            @Nullable final String operator,
             @Nullable final Product product,
-            @Nullable final String label) {
-        Style styleFromNetwork = null;
-        if (product != null) {
+            @Nullable final String label,
+            @Nullable final Style aStyleFromNetwork) {
+        Style styleFromNetwork = aStyleFromNetwork;
+        if (styleFromNetwork == null && product != null) {
             if (product.equals(Product.HIGH_SPEED_TRAIN)) {
-                if (network != null) {
-                    if (!OPERATOR_DB_FERNVERKEHR.equals(network))
+                if (operator != null) {
+                    if (!OPERATOR_DB_FERNVERKEHR.equals(operator))
                         styleFromNetwork = STYLE_NON_DB_HIGH_SPEED_TRAIN;
                 } else {
-                    if (label == null || !(label.startsWith("ICE ") || label.startsWith("IC ")))
+                    if (label != null && !(label.startsWith("ICE ") || label.startsWith("IC ")))
                         styleFromNetwork = STYLE_NON_DB_HIGH_SPEED_TRAIN;
                 }
             }
@@ -288,7 +291,7 @@ public abstract class DbProvider extends AbstractNetworkProvider {
                 styleFromNetwork = PRODUCT_STYLES.get(product);
             }
         }
-        return Standard.resolveLineStyle(null, network, product, label, styleFromNetwork);
+        return super.lineStyle(operator, product, label, styleFromNetwork);
     }
 
     public static Description getDbDescription() {
@@ -584,7 +587,24 @@ public abstract class DbProvider extends AbstractNetworkProvider {
     }
 
     private static final Pattern P_SPLIT_NAME_ONE_COMMA = Pattern.compile("([^,(]*(\\([^)]*\\))?), ([^,]*)");
+
+    protected String[] splitStationNameIntern(final String name) {
+        if (Standard.doNotSplitStationNames)
+            return new String[] { null, name };
+        return splitStationName(name);
+    }
+
     protected String[] splitStationName(final String name) {
+        return splitPlaceAndName(name, P_SPLIT_NAME_ONE_COMMA, 3, 1);
+    }
+
+    protected String[] splitDirectionNameIntern(final String name) {
+        if (Standard.doNotSplitDirectionNames)
+            return new String[] { null, name };
+        return splitDirectionName(name);
+    }
+
+    protected String[] splitDirectionName(final String name) {
         return splitPlaceAndName(name, P_SPLIT_NAME_ONE_COMMA, 3, 1);
     }
 
@@ -614,8 +634,8 @@ public abstract class DbProvider extends AbstractNetworkProvider {
             final LocationType type, final String id, final Point coord, final String name,
             final Set<Product> products, final String bahnhofsInfoId) {
         final String[] placeAndName =
-                type == LocationType.STATION ? splitStationName(name)
-                : type == LocationType.DIRECTION ? splitStationName(name)
+                type == LocationType.STATION ? splitStationNameIntern(name)
+                : type == LocationType.DIRECTION ? splitDirectionNameIntern(name)
                 : splitAddress(name);
         return new Location(type, id, coord, placeAndName[0], placeAndName[1], products,
                 bahnhofsInfoId == null ? null : new LocationAdditionalData(bahnhofsInfoId));
@@ -633,11 +653,12 @@ public abstract class DbProvider extends AbstractNetworkProvider {
     protected String getLocationInfoUrl(final String id, final String bahnhofsInfoId) {
         if (bahnhofsInfoId == null)
             return null;
-        final String infoId = bahnhofsInfoId != null ? bahnhofsInfoId : (id != null && id.length() <= 10) ? id : null;
-        return infoId == null ? null : (
-                "https://www.bahnhof.de"
-                + ("de".equals(this.userInterfaceLanguage) ? "" : "/en")
-                + "/bahnhof-de/id/" + infoId);
+        final String infoId = bahnhofsInfoId != null ? bahnhofsInfoId
+                : (id != null && id.length() <= 10) ? id
+                : null;
+        return infoId == null ? null : String.format(
+                "https://db.info/%sid/%s", // legacy: "https://www.bahnhof.de/%sbahnhof-de/id/%s",
+                "de".equals(this.userInterfaceLanguage) ? "" : "en/", infoId);
     }
 
     private String createLidEntry(final String key, final Object value) {
@@ -711,5 +732,26 @@ public abstract class DbProvider extends AbstractNetworkProvider {
             final DbJourneyRef journeyRef,
             final Location location, final Date time) throws IOException {
         return null;
+    }
+
+    protected String createJourneyMessagesString(final List<String> messages, final int numImportant) {
+        if (messages.isEmpty())
+            return null;
+        if (this.messagesAsSimpleHtml) {
+            messages.add(numImportant, LESS_IMPORTANT_HTML_SPLIT_MARKER);
+            final String s = join("<br>", messages);
+            if (numImportant == 0)
+                return s.replace(LESS_IMPORTANT_HTML_SPLIT_MARKER + "<br>", LESS_IMPORTANT_HTML_SPLIT_MARKER);
+            return s.replace("<br>" + LESS_IMPORTANT_HTML_SPLIT_MARKER, LESS_IMPORTANT_HTML_SPLIT_MARKER);
+        } else {
+            return join(" - ", messages);
+        }
+    }
+
+    // replace with String.join() at some point
+    private static String join(final CharSequence delimiter, final Iterable<? extends CharSequence> elements) {
+        final StringJoiner joiner = new StringJoiner(delimiter);
+        elements.forEach(joiner::add);
+        return joiner.toString();
     }
 }
