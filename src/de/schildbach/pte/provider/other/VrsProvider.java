@@ -160,7 +160,6 @@ public class VrsProvider extends AbstractNetworkProvider {
     private static final String QUERY_PARAM_SRV_WEB = "web";
     protected static final String SERVER_PRODUCT = "vrs";
 
-    @SuppressWarnings("serial")
     protected static final List<Pattern> NAME_WITH_POSITION_PATTERNS = new ArrayList<>() {
         {
             // Bonn Hauptbahnhof (ZOB) - Bussteig F2
@@ -180,7 +179,7 @@ public class VrsProvider extends AbstractNetworkProvider {
             add(Pattern.compile("(.*) Bussteig (.*)"));
         }
     };
-    protected static final Pattern nrwTarifPattern = Pattern.compile("([\\d]+,\\d\\d)");
+    protected static final Pattern nrwTarifPattern = Pattern.compile("(\\d+,\\d\\d)");
 
     protected static final Map<String, Style> STYLES = new HashMap<>();
 
@@ -382,8 +381,7 @@ public class VrsProvider extends AbstractNetworkProvider {
         final HttpUrl.Builder builder = apiBase.newBuilder();
         builder.addQueryParameter("eID", eID);
         final String srv = isAppMode ? QUERY_PARAM_SRV_APP : QUERY_PARAM_SRV_WEB;
-        if (srv != null)
-            builder.addQueryParameter("srv", srv);
+        builder.addQueryParameter("srv", srv);
         return builder;
     }
 
@@ -491,22 +489,20 @@ public class VrsProvider extends AbstractNetworkProvider {
             final JSONObject head = new JSONObject(page.toString());
             final String error = head.optString("error", null);
             if (error != null) {
-                if (error.equals("ASS2-Server lieferte leere Antwort."))
-                    return new QueryDeparturesResult(new ResultHeader(NetworkId.VRS, SERVER_PRODUCT),
-                            QueryDeparturesResult.Status.SERVICE_DOWN);
-                else if (error.equals("Leere ASS-ID und leere Koordinate"))
-                    return new QueryDeparturesResult(new ResultHeader(NetworkId.VRS, SERVER_PRODUCT),
-                            QueryDeparturesResult.Status.INVALID_STATION);
-                else if (error.equals("Keine Abfahrten gefunden."))
-                    return new QueryDeparturesResult(new ResultHeader(NetworkId.VRS, SERVER_PRODUCT),
-                            QueryDeparturesResult.Status.INVALID_STATION);
-                else
-                    throw new IllegalStateException("unknown error: " + error);
+                return switch (error) {
+                    case "ASS2-Server lieferte leere Antwort." ->
+                            new QueryDeparturesResult(new ResultHeader(NetworkId.VRS, SERVER_PRODUCT),
+                                    QueryDeparturesResult.Status.SERVICE_DOWN);
+                    case "Leere ASS-ID und leere Koordinate", "Keine Abfahrten gefunden." ->
+                            new QueryDeparturesResult(new ResultHeader(NetworkId.VRS, SERVER_PRODUCT),
+                                    QueryDeparturesResult.Status.INVALID_STATION);
+                    default -> throw new IllegalStateException("unknown error: " + error);
+                };
             }
             final JSONArray timetable = head.getJSONArray("timetable");
             final ResultHeader header = new ResultHeader(NetworkId.VRS, SERVER_PRODUCT);
             final QueryDeparturesResult result = new QueryDeparturesResult(header);
-            if (timetable.length() == 0) {
+            if (timetable.isEmpty()) {
                 return new QueryDeparturesResult(header, QueryDeparturesResult.Status.INVALID_STATION);
             }
             // for all stations
@@ -903,11 +899,7 @@ public class VrsProvider extends AbstractNetworkProvider {
                                     ((departurePlanned.getTime() + 59999) / 60000) * 60000,
                                     departurePlanned.getOffset());
                         }
-                        if (arrivalPlanned != null) {
-                            arrivalPlanned = new PTDate(
-                                    (arrivalPlanned.getTime() / 60000) * 60000,
-                                    arrivalPlanned.getOffset());
-                        }
+                        arrivalPlanned = new PTDate( (arrivalPlanned.getTime() / 60000) * 60000, arrivalPlanned.getOffset());
 
                         final Trip.Individual newLeg = new Trip.Individual(Trip.Individual.Type.WALK, segmentOrigin, departurePlanned,
                                 segmentDestination, arrivalPlanned, (int) distance);
@@ -920,7 +912,7 @@ public class VrsProvider extends AbstractNetworkProvider {
                                         segmentOriginPosition, segmentOriginPosition, false),
                                 createStop(now, segmentDestination, false /* departure */, arrivalPlanned, arrivalPredicted,
                                         segmentDestinationPosition, segmentDestinationPosition, false),
-                                intermediateStops, message.length() > 0 ? message.toString() : null);
+                                intermediateStops, !message.isEmpty() ? message.toString() : null);
                         newLeg.setPath(points);
                         legs.add(newLeg);
                     } else {
@@ -930,13 +922,11 @@ public class VrsProvider extends AbstractNetworkProvider {
                 final int changes = route.getInt("changes");
                 final List<Fare> fares = parseFare(route.optJSONObject("costs"));
 
-                trips.add(new Trip(
-                        now,
-                        null /* id */, null, tripOrigin, tripDestination, legs, fares, null /* capacity */,
+                trips.add(new Trip(now,null, null, tripOrigin, tripDestination, legs, fares, null,
                         changes));
             }
             final String generatedStr = head.getString("generated");
-            final long serverTime = !generatedStr.isEmpty() ? parseDateTime(generatedStr).getTime() : null;
+            final long serverTime = !generatedStr.isEmpty() ? parseDateTime(generatedStr).getTime() : 0;
             final ResultHeader header = new ResultHeader(NetworkId.VRS, SERVER_PRODUCT, null, null, serverTime);
             context.from = from;
             context.to = to;
@@ -1060,7 +1050,7 @@ public class VrsProvider extends AbstractNetworkProvider {
         final StringBuilder ret = new StringBuilder();
         for (final Product product : products) {
             final String productStr = generateProduct(product);
-            if (ret.length() > 0 && !ret.substring(ret.length() - 1).equals(",") && !productStr.isEmpty()) {
+            if (!ret.isEmpty() && !ret.substring(ret.length() - 1).equals(",") && !productStr.isEmpty()) {
                 ret.append(",");
             }
             ret.append(productStr);
@@ -1069,31 +1059,20 @@ public class VrsProvider extends AbstractNetworkProvider {
     }
 
     private static String generateProduct(final Product product) {
-        switch (product) {
-        case BUS:
+        return switch (product) {
             // can't filter for RailReplacementServices although this value is valid in API responses
-            return "Bus,CommunityBus";
-        case CABLECAR:
-        case COACH:
+            case BUS -> "Bus,CommunityBus";
             // no mapping in VRS
-            return "";
-        case FERRY:
-            return "Boat";
-        case HIGH_SPEED_TRAIN:
-            return "LongDistanceTrains";
-        case ON_DEMAND:
-            return "OnDemandServices";
-        case REGIONAL_TRAIN:
-            return "RegionalTrains";
-        case SUBURBAN_TRAIN:
-            return "SuburbanTrains";
-        case SUBWAY:
-            return "LightRail,Underground";
-        case TRAM:
-            return "LightRail";
-        default:
-            throw new IllegalArgumentException("unknown product: '" + product + "'");
-        }
+            case CABLECAR, COACH -> "";
+            case FERRY -> "Boat";
+            case HIGH_SPEED_TRAIN -> "LongDistanceTrains";
+            case ON_DEMAND -> "OnDemandServices";
+            case REGIONAL_TRAIN -> "RegionalTrains";
+            case SUBURBAN_TRAIN -> "SuburbanTrains";
+            case SUBWAY -> "LightRail,Underground";
+            case TRAM -> "LightRail";
+            default -> throw new IllegalArgumentException("unknown product: '" + product + "'");
+        };
     }
 
     private LocationWithPosition parseLocationAndPosition(
@@ -1188,7 +1167,7 @@ public class VrsProvider extends AbstractNetworkProvider {
         return date == null ? null : new PTDate(date, timeZone);
     }
 
-    private final Point stationToCoord(final String id) throws IOException {
+    private Point stationToCoord(final String id) throws IOException {
         final HttpUrl.Builder url = newRequestBuilder("tx_vrsinfo_ass2_timetable");
         url.addQueryParameter("i", id);
 
