@@ -45,11 +45,7 @@ import okhttp3.HttpUrl;
  */
 public abstract class BvgProvider extends AbstractHafasClientInterfaceProvider {
     public static class Legacy extends BvgProvider {
-        private static final HttpUrl API_BASE = HttpUrl.parse(
-                // "https://bvg-apps-ext.hafas.de/" // from original PTE legacy
-                // "https://bvg.hafas.cloud/apps/" // from original PTE since June 2026, is the one used by the BVG web server
-                "https://bvg-apps.hafas.de/"
-        );
+        private static final HttpUrl API_BASE = HttpUrl.parse( "https://bvg-apps.hafas.de/");
         private static final String DEFAULT_API_CLIENT = "{\"id\":\"BVG\",\"type\":\"AND\"}";
 
         public Legacy(final String apiAuthorization) {
@@ -129,7 +125,7 @@ public abstract class BvgProvider extends AbstractHafasClientInterfaceProvider {
     }
 
     private static final Pattern P_SPLIT_NAME_SU = Pattern.compile("(.*?)(?:\\s+\\((S|U|S\\+U)\\))?");
-    private static final Pattern P_SPLIT_NAME_BUS = Pattern.compile("(.*?)(\\s+\\[([^\\]]+)\\])?");
+    private static final Pattern P_SPLIT_NAME_BUS = Pattern.compile("(.*?)(\\s+\\[([^]]+)])?");
 
     @Override
     protected String[] splitStationName(String name) {

@@ -18,7 +18,6 @@
 package de.schildbach.pte.provider.efa;
 
 import java.nio.charset.StandardCharsets;
-import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -27,11 +26,9 @@ import javax.annotation.Nullable;
 
 import de.schildbach.pte.NetworkId;
 import de.schildbach.pte.dto.Line;
-import de.schildbach.pte.dto.Location;
 import de.schildbach.pte.dto.Product;
 import de.schildbach.pte.dto.Style;
 import de.schildbach.pte.dto.Style.Shape;
-import de.schildbach.pte.dto.TripOptions;
 
 import de.schildbach.pte.exception.ParserException;
 import okhttp3.HttpUrl;

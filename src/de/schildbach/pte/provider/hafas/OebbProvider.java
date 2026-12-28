@@ -25,7 +25,6 @@ import java.util.regex.Matcher;
 import javax.annotation.Nullable;
 
 import de.schildbach.pte.NetworkId;
-import de.schildbach.pte.Standard;
 import de.schildbach.pte.dto.Line;
 import de.schildbach.pte.dto.Product;
 
@@ -64,17 +63,6 @@ public class OebbProvider extends AbstractHafasClientInterfaceProvider {
         setApiAuthorization(apiAuthorization);
         setStyles(STYLES);
     }
-
-//    private static final String[] PLACES = { "Wien", "Graz", "Linz/Donau", "Salzburg", "Innsbruck" };
-//
-//    @Override
-//    protected String[] splitStationName(final String name) {
-//        for (final String place : PLACES)
-//            if (name.startsWith(place + " "))
-//                return new String[] { place, name.substring(place.length() + 1) };
-//        return super.splitStationName(name);
-//    }
-
 
     // list all places, which contain at least one space
     // except: places with "Bad "-prefix and no further spaces

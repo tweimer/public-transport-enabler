@@ -37,8 +37,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.Date;
 import java.util.Set;
 
-import static java.util.Objects.requireNonNull;
-
 /**
  * @author Andreas Schildbach
  */

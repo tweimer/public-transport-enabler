@@ -174,9 +174,9 @@ public abstract class DbProvider extends AbstractNetworkProvider {
             final Location location,
             final long time,
             final boolean arrival) {
-        if (!arrival && isSameStop(leg.departureStop, location, time, arrival))
+        if (!arrival && isSameStop(leg.departureStop, location, time, false))
             return leg.departureStop;
-        if (arrival && isSameStop(leg.arrivalStop, location, time, arrival))
+        if (arrival && isSameStop(leg.arrivalStop, location, time, true))
             return leg.arrivalStop;
         if (leg.intermediateStops != null) {
             for (final Stop stop : leg.intermediateStops) {
@@ -374,8 +374,7 @@ public abstract class DbProvider extends AbstractNetworkProvider {
         @Override
         public boolean equals(final Object o) {
             if (this == o) return true;
-            if (!(o instanceof DbTripRef)) return false;
-            final DbTripRef that = (DbTripRef) o;
+            if (!(o instanceof DbTripRef that)) return false;
             return super.equals(that)
                     && Objects.equals(ctxRecon, that.ctxRecon)
                     && limitToDticket == that.limitToDticket
@@ -449,8 +448,7 @@ public abstract class DbProvider extends AbstractNetworkProvider {
         @Override
         public boolean equals(final Object o) {
             if (this == o) return true;
-            if (!(o instanceof DbJourneyRef)) return false;
-            final DbJourneyRef that = (DbJourneyRef) o;
+            if (!(o instanceof DbJourneyRef that)) return false;
             return Objects.equals(journeyId, that.journeyId)
                     && Objects.equals(line, that.line);
         }
@@ -464,9 +462,9 @@ public abstract class DbProvider extends AbstractNetworkProvider {
     @Override
     public TripRef createTripRefFromPreviousTripWithNewLegs(final Trip trip, final List<Trip.Leg> newLegs, final Location newTo) {
         final TripRef prevTripRef = trip.tripRef;
-        if (!(prevTripRef instanceof DbTripRef))
+        if (!(prevTripRef instanceof DbTripRef dbTripRef))
             return null;
-        return new DbTripRef((DbTripRef) prevTripRef, refreshTokenFromPublicLegs(newLegs), newTo);
+        return new DbTripRef(dbTripRef, refreshTokenFromPublicLegs(newLegs), newTo);
     }
 
     public static String refreshTokenFromPublicLegs(final List<Trip.Leg> legs) {
@@ -474,12 +472,10 @@ public abstract class DbProvider extends AbstractNetworkProvider {
         builder.append("¶HKI¶");
         boolean isNotFirst = false;
         for (final Trip.Leg leg : legs) {
-            if (leg instanceof Trip.Public) {
-                final Trip.Public publicLeg = (Trip.Public) leg;
+            if (leg instanceof Trip.Public publicLeg) {
                 final JourneyRef journeyRef = publicLeg.journeyRef;
-                if (!(journeyRef instanceof AbstractBahnvorhersageProvider.BahnvorhersageJourneyRef))
+                if (!(journeyRef instanceof AbstractBahnvorhersageProvider.BahnvorhersageJourneyRef bahnvorhersageJourneyRef))
                     return null;
-                final AbstractBahnvorhersageProvider.BahnvorhersageJourneyRef bahnvorhersageJourneyRef = (AbstractBahnvorhersageProvider.BahnvorhersageJourneyRef) journeyRef;
                 final String bahnvorhersageRefreshJourneyId = bahnvorhersageJourneyRef.getBahnvorhersageRefreshJourneyId();
                 if (bahnvorhersageRefreshJourneyId == null)
                     return null;
@@ -645,20 +641,18 @@ public abstract class DbProvider extends AbstractNetworkProvider {
     public String getLocationInfoUrl(final Location location) {
         return getLocationInfoUrl(
                 location.id,
-                location.additionalData instanceof LocationAdditionalData
-                        ? ((LocationAdditionalData) location.additionalData).bahnhofsInfoId
+                location.additionalData instanceof LocationAdditionalData locationAdditionalData
+                        ? locationAdditionalData.bahnhofsInfoId
                         : null);
     }
 
     protected String getLocationInfoUrl(final String id, final String bahnhofsInfoId) {
         if (bahnhofsInfoId == null)
             return null;
-        final String infoId = bahnhofsInfoId != null ? bahnhofsInfoId
-                : (id != null && id.length() <= 10) ? id
-                : null;
-        return infoId == null ? null : String.format(
-                "https://db.info/%sid/%s", // legacy: "https://www.bahnhof.de/%sbahnhof-de/id/%s",
-                "de".equals(this.userInterfaceLanguage) ? "" : "en/", infoId);
+        // legacy: "https://www.bahnhof.de/%sbahnhof-de/id/%s",
+        return String.format(
+                        "https://db.info/%sid/%s", // legacy: "https://www.bahnhof.de/%sbahnhof-de/id/%s",
+                        "de".equals(this.userInterfaceLanguage) ? "" : "en/", bahnhofsInfoId);
     }
 
     private String createLidEntry(final String key, final Object value) {

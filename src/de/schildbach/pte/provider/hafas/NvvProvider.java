@@ -97,15 +97,6 @@ public class NvvProvider extends AbstractHafasClientInterfaceProvider {
 
     @Override
     protected String[] splitStationName(final String placeAndName) {
-//        if (placeAndName.startsWith("F "))
-//            return new String[] {"Frankfurt", placeAndName.substring(2)};
-//
-//        if (placeAndName.startsWith("OF "))
-//            return new String[] {"Offenbach", placeAndName.substring(3)};
-//
-//        if (placeAndName.startsWith("MZ "))
-//            return new String[] {"Mainz", placeAndName.substring(3)};
-
         return parseSpaceDelimitedPlaceAndStation(placeAndName, SPECIAL_PLACES);
     }
 

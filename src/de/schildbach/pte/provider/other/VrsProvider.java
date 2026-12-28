@@ -515,7 +515,7 @@ public class VrsProvider extends AbstractNetworkProvider {
                 // for all departures
                 for (int iEvent = 0; iEvent < events.length(); iEvent++) {
                     final JSONObject event = events.getJSONObject(iEvent);
-                    PTDate plannedTime = null;
+                    PTDate plannedTime;
                     PTDate predictedTime = null;
                     if (event.has("departureScheduled")) {
                         plannedTime = parseDateTime(event.getString("departureScheduled"));

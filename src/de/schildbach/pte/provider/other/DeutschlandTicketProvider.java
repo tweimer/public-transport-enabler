@@ -21,9 +21,7 @@ import de.schildbach.pte.NetworkId;
 import de.schildbach.pte.provider.db.DbWebProvider;
 
 public final class DeutschlandTicketProvider extends
-    DbWebProvider.DeutschlandTicket
-    // DbMovasProvider.DeutschlandTicket
-{
+    DbWebProvider.DeutschlandTicket {
     public DeutschlandTicketProvider() {
         super(NetworkId.DEUTSCHLANDTICKET);
     }

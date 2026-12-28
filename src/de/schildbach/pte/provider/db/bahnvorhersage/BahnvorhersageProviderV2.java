@@ -64,13 +64,9 @@ public final class BahnvorhersageProviderV2 extends AbstractBahnvorhersageProvid
         String page = null;
         try {
             final JSONObject request = buildRequestObject(trip);
-            if (request == null) {
-                log.error("unable to build request for bahnvorhersage");
-                return null;
-            }
             page = doRequest(url, request.toString());
             final JSONArray res = new JSONArray(page);
-            if (res.length() < 1)
+            if (res.isEmpty())
                 return null;
             return parseLegsFromJourneyResult(res.getJSONObject(0));
         } catch (final JSONException x) {
@@ -203,7 +199,7 @@ public final class BahnvorhersageProviderV2 extends AbstractBahnvorhersageProvid
     }
 
     private static final Pattern P_REGIONAL_FAHRTNR = Pattern.compile("^[^(]*\\(([^)]*)\\).*$");
-    private static final Pattern P_LONG_DISTANCE_FAHRTNR = Pattern.compile("^[^\\d]*(\\d+).*$");
+    private static final Pattern P_LONG_DISTANCE_FAHRTNR = Pattern.compile("^\\D*(\\d+).*$");
 
     private JSONObject buildLineObject(final Trip.Public leg) throws JSONException {
         final JSONObject oLine = new JSONObject();
@@ -257,7 +253,7 @@ public final class BahnvorhersageProviderV2 extends AbstractBahnvorhersageProvid
             case STATION:
                 type = "station";
                 id = location.id;
-                name = location == null ? null : location.fullName(true);
+                name = location.fullName(true);
                 break;
         }
         if (type == null)
@@ -336,7 +332,7 @@ public final class BahnvorhersageProviderV2 extends AbstractBahnvorhersageProvid
 
     private void setCancelled(final JSONObject obj, final boolean isCancelled) throws JSONException {
         if (isCancelled)
-            obj.put("cancelled", isCancelled);
+            obj.put("cancelled", true);
     }
 
     private Object forceJsonNull(final Object obj) {

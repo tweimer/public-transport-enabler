@@ -274,11 +274,9 @@ public class StringReplaceReader extends FilterReader implements Cloneable {
         if (charsRead == charsToRead) // full read
         {
             inputBufferCharCount = inputBufferCharCount + charsRead;
-            charsToRead = 0;
         } else if (charsRead > 0) // parial read
         {
             inputBufferCharCount = inputBufferCharCount + charsRead;
-            charsToRead = charsToRead - charsRead;
 
         } else if (charsRead == EOFIndicator) {
             reachedEOF = true;

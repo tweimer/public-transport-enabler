@@ -48,15 +48,10 @@ public class NsProvider extends AbstractHafasLegacyProvider {
     @Override
     protected Product normalizeType(final String type) {
         final String ucType = type.toUpperCase();
-
-        if (ucType.equals("SPR"))
-            return Product.REGIONAL_TRAIN;
-        if (ucType.equals("N")) // Avignon
-            return Product.REGIONAL_TRAIN;
-
-        if ("FERRY".equals(ucType))
-            return Product.FERRY;
-
-        return super.normalizeType(type);
+        return switch (ucType) {
+            case "SPR", "N" -> Product.REGIONAL_TRAIN;
+            case "FERRY" -> Product.FERRY;
+            default -> super.normalizeType(type);
+        };
     }
 }
